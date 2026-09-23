@@ -18,14 +18,16 @@
 
 Agent 执行任务的默认路径是：
 
-- L0 局部修改：`AGENTS.md` → 代码 → 测试 → PR。
-- L1 跨组件/高风险但契约不变：`AGENTS.md` → 一份主 Dossier → 代码 → 测试 → PR。
+- L0 局部修改：`AGENTS.md` → 代码 → 测试 → 本地 diff 与交付说明。
+- L1 跨组件/高风险但契约不变：`AGENTS.md` → 一份主 Dossier → 代码 → 测试 → 本地 diff 与交付说明。
 - L2/L3 契约或架构变化：在 L1 基础上最多先打开一份相关 Current View；只有触及长期决策边界时再打开相关 ADR。
 - L4 验证升级：Dossier → 对应证据 → 由集成/文档收口者升级状态。
 
-这是一条按事件升级的路径，不要求从 Dossier 递归阅读其全部链接。完整架构阅读清单仅用于 onboarding、整体审计或明确的跨系统设计任务。
+默认交付终点与持续任务中的授权范围遵循 [AGENTS.md](../../AGENTS.md#human-controlled-version-control-and-parallel-agent-delivery)；提交、推送或 PR 按已明确授权的动作执行。这是一条按事件升级的路径，不要求从 Dossier 递归阅读其全部链接。
 
-新成员按以下顺序阅读：
+日常任务从相关 Dossier 开始。智能成稿的[阅读入口](../features/smart-dictation.md#快速定位)直接指向契约与验证缺口；交付链路的[源码核对入口](runtime-views.md#使用范围与源码核对入口)记录局部核对范围。其余 C4/arc42 仍用于历史导航，不能据此推定当前调用关系。维护者在集成或发布复核时，优先核对本次实际变化的视图范围，不要求每次刷新所有图。
+
+需要系统全貌时按需选择以下材料：
 
 1. [对应功能的 Feature Dossier](../features/README.md)
 2. [系统上下文图](c4-context.md)

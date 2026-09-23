@@ -5,7 +5,7 @@
   "featureSchema": "docs/features/feature-dossier.schema.json",
   "proposalDir": "docs/architecture/proposals",
   "postmortemDir": "docs/postmortems",
-  "knowledgeEntries": ["README.md", "docs/architecture.md", "docs/troubleshooting.md"],
+  "knowledgeEntries": ["AGENTS.md", "CONTRIBUTING.md", "README.md", "docs/architecture.md", "docs/troubleshooting.md"],
   "codeMap": "docs/architecture/code-map.json",
   "codeMapSchema": "docs/architecture/code-map.schema.json",
   "facts": "docs/architecture/architecture-facts.json",

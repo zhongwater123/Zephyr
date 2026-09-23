@@ -66,7 +66,9 @@ Dossier 是跨组件或高风险任务的单一产品入口，不是通往全部
 
 ## 元数据
 
-Dossier 以 `---` 包围的 JSON 对象开头。JSON 同时是 YAML 的合法子集，可直接用 `JSON.parse` 和 [JSON Schema](feature-dossier.schema.json) 校验，无需新增解析依赖。
+Dossier 保留一个 JSON 元数据对象，使用同一份 [JSON Schema](feature-dossier.schema.json) 校验。现有文件继续使用 `---` 包围的前置 JSON；[智能成稿](smart-dictation.md)试用正文优先布局，将原 JSON 放在文末唯一的 `<details id="dossier-metadata">` 块中，块内使用 `json` 围栏。检查器兼容两种位置并拒绝重复或损坏的元数据；无需全量迁移，也不另建手工同步的摘要文件。
+
+试点文件的快速入口只链接契约、开放假设和验证状态；追踪 JSON 与历史按需展开。位置调整不改变契约、验收 ID、证据或语义状态。
 
 ```markdown
 ---
@@ -109,7 +111,7 @@ Dossier 以 `---` 包围的 JSON 对象开头。JSON 同时是 YAML 的合法子
 
 `implemented` 只表示当前实现已经过对应 revision 的源码符合性复核且没有登记中的实现偏差；它不表示目标环境已经验证。发现 Actor 绕行、部分提交、未实现契约或其他与 Accepted ADR/验收不一致的行为时，必须使用 `in_progress` 并在 `implementationReview.knownDeviations` 中列出。Accepted ADR 只表示决策已接受，不自动升级实现状态。
 
-`confirmed` 不是作者自我声明。它必须包含 `confirmation.confirmedBy`、`confirmedAt` 和可追溯的 `sourceRef`；尚无确认来源时保持 `draft`。
+`confirmed` 不是作者自我声明。它必须包含 `confirmation.confirmedBy`、`confirmedAt` 和可追溯的 `sourceRef`；尚无确认来源时保持 `draft`。新增或实质修订的确认应引用可定位的任务 ID、Issue/PR 评论链接或批准记录，并简述确认范围。私有讨论使用内部标识即可，无需公开完整对话。既有模糊引用仅在影响当前判断时补齐；不要猜造链接、批量重置状态或全量补字段。
 
 每个验收切片用 `requiredEvidence` 声明完成它真正需要的证据能力，例如 `automated`、`windows_webview2`、`runtime_hook`、`fault_injection`、`restart_persistence` 或 `external_app_interop`。证据用 `capabilities` 声明实际覆盖能力，并通过 `acceptanceCoverage` 对每个关联验收单独标记 `full` 或 `partial`；只有 `result=pass`、覆盖为 `full` 且新鲜度有效的能力才能完成验收。自动化证据还必须提供可追踪的 `testRefs`。`method=automated` 本身不能证明真实 WebView2 或 Windows Hook。
 
@@ -117,7 +119,7 @@ Dossier 以 `---` 包围的 JSON 对象开头。JSON 同时是 YAML 的合法子
 
 ## 正文模板
 
-每份 Dossier 固定包含以下必需章节，避免把产品规范和实现叙事混写：
+每份 Dossier 包含以下必需章节，避免把产品规范和实现叙事混写。清单不强制排列顺序；智能成稿试点将验证状态提前，方便先定位未完成范围：
 
 1. `用户目标`
 2. `验收场景`

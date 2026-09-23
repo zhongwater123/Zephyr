@@ -40,6 +40,25 @@ function parseJsonFrontMatter(file) {
   return parseJsonFrontMatterText(readFileSync(file, "utf8"), repoPath(path.relative(root, file)));
 }
 
+function parseFeatureDossierText(contents, label = "dossier") {
+  const marker = '<details id="dossier-metadata">';
+  const count = contents.split(marker).length - 1;
+  if (contents.startsWith("---")) {
+    if (count) throw new Error(`${label}: Dossier 元数据只能声明一次`);
+    return parseJsonFrontMatterText(contents, label);
+  }
+  if (count !== 1) throw new Error(`${label}: 需要唯一的 Dossier 元数据`);
+  const match = contents.match(/^<details id="dossier-metadata">\r?\n<summary>[^\r\n]+<\/summary>\s*\r?\n```json\r?\n([\s\S]*?)\r?\n```\r?\n<\/details>\s*$/m);
+  if (!match || match.index + match[0].length !== contents.length) {
+    throw new Error(`${label}: Dossier 文末元数据格式无效`);
+  }
+  try {
+    return { metadata: JSON.parse(match[1]), body: contents.slice(0, match.index) };
+  } catch (error) {
+    throw new Error(`${label}: Dossier JSON 元数据无效：${error.message}`);
+  }
+}
+
 function loadArchitecture() {
   const config = readJson(configPath, "架构配置");
   const architectureDir = path.resolve(root, config.architectureDir);
@@ -106,13 +125,18 @@ function changedFiles(base) {
   return new Set(files);
 }
 
-function sourceAffectedIds(map, changed) {
-  const affected = new Set();
+function directSourceIds(map, changed) {
+  const direct = new Set();
   for (const component of map.components) {
     if ([...changed].some((file) => component.source.some((entry) => sourceMatches(repoPath(entry), file)))) {
-      affected.add(component.id);
+      direct.add(component.id);
     }
   }
+  return direct;
+}
+
+function sourceAffectedIds(map, changed) {
+  const affected = directSourceIds(map, changed);
 
   let expanded = true;
   while (expanded) {
@@ -189,7 +213,7 @@ function loadFeatureDossiers(featureDir) {
     .sort()
     .map((name) => {
       const file = path.join(featureDir, name);
-      return { file, ...parseJsonFrontMatter(file) };
+      return { file, ...parseFeatureDossierText(readFileSync(file, "utf8"), repoPath(path.relative(root, file))) };
     });
 }
 
@@ -206,14 +230,11 @@ function runImpact(architecture) {
   const { map, featureDir } = architecture;
   const dossiers = loadFeatureDossiers(featureDir);
   const changed = changedFiles(baseRef);
-  const directSource = new Set();
+  const directSource = directSourceIds(map, changed);
   const directDocs = new Set();
   const directlyChangedFeatures = new Set();
 
   for (const component of map.components) {
-    if ([...changed].some((file) => component.source.some((entry) => sourceMatches(repoPath(entry), file)))) {
-      directSource.add(component.id);
-    }
     const narrative = [...component.docs, ...(component.implementationGuides ?? []), ...component.adrs].map(repoPath);
     if ([...changed].some((file) => narrative.includes(file))) directDocs.add(component.id);
   }
@@ -261,11 +282,12 @@ function runImpact(architecture) {
       directlyChangedFeatures.has(dossier.metadata.featureId) ||
       dossier.metadata.components.some((id) => directIds.has(id)),
   );
-  const conditionalViews = [...new Set(affected.flatMap((component) => component.docs))].sort();
+  const directComponents = affected.filter((component) => directIds.has(component.id));
+  const conditionalViews = [...new Set(directComponents.flatMap((component) => component.docs))].sort();
   const conditionalGuides = [
-    ...new Set(affected.flatMap((component) => component.implementationGuides ?? [])),
+    ...new Set(directComponents.flatMap((component) => component.implementationGuides ?? [])),
   ].sort();
-  const conditionalAdrs = [...new Set(affected.flatMap((component) => component.adrs))].sort();
+  const conditionalAdrs = [...new Set(directComponents.flatMap((component) => component.adrs))].sort();
 
   console.log("\n最小上下文路由（不是文档完成清单）：");
   console.log("- 必读：AGENTS.md、受影响代码和测试。");
@@ -295,6 +317,7 @@ function runImpact(architecture) {
   console.log(
     `- 受影响组件：${affected.length} 个（直接源码 ${directSource.size}、直接文档 ${directDocs.size}、其余为依赖传播）。需要逐组件原因时使用 --verbose。`,
   );
+  console.log("- 上述阅读入口来自直接命中；依赖传播继续参与证据审计，传播组件的文档仅在 --verbose 展开。");
 
   if (verboseImpact) {
     console.log("\n逐组件明细：");
@@ -349,29 +372,59 @@ function runImpact(architecture) {
   }
 }
 
+function markdownAnchorIds(contents) {
+  const ids = new Set([...contents.matchAll(/<(?:a|details)\b[^>]*\bid=["']([^"']+)["']/g)].map((match) => match[1]));
+  let fence;
+  for (const line of contents.split(/\r?\n/)) {
+    const delimiter = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (delimiter) {
+      if (!fence) fence = delimiter[1];
+      else if (delimiter[1][0] === fence[0] && delimiter[1].length >= fence.length) fence = undefined;
+      continue;
+    }
+    if (fence) continue;
+    const heading = line.match(/^#{1,6}\s+(.+?)(?:\s+#+)?\s*$/);
+    if (!heading) continue;
+    const slug = heading[1].replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/<[^>]+>/g, "").toLowerCase()
+      .replace(/[^\p{L}\p{M}\p{N}_\-\s]/gu, "").replace(/\s/g, "-");
+    let id = slug;
+    for (let suffix = 1; ids.has(id); suffix++) id = `${slug}-${suffix}`;
+    ids.add(id);
+  }
+  return ids;
+}
+
 function validateRelativeLinks(markdownFiles, errors) {
   const linkPattern = /!?\[[^\]]*\]\(([^)]+)\)/g;
+  const anchorCache = new Map();
   for (const file of markdownFiles) {
     const contents = readFileSync(file, "utf8");
     for (const match of contents.matchAll(linkPattern)) {
       let target = match[1].trim();
       if (target.startsWith("<") && target.endsWith(">")) target = target.slice(1, -1);
       target = target.split(/\s+"/, 1)[0];
-      if (/^(https?:|mailto:|#)/i.test(target)) continue;
+      if (/^(https?:|mailto:)/i.test(target)) continue;
       const withoutAnchor = target.split("#", 1)[0].split("?", 1)[0];
-      if (!withoutAnchor) continue;
       let decoded;
+      let anchor;
       try {
         decoded = decodeURIComponent(withoutAnchor);
+        anchor = target.includes("#") ? decodeURIComponent(target.slice(target.indexOf("#") + 1)) : "";
       } catch {
         errors.push(`${repoPath(path.relative(root, file))}: 无法解码链接 ${target}`);
         continue;
       }
-      const resolved = path.resolve(path.dirname(file), decoded);
+      const resolved = decoded ? path.resolve(path.dirname(file), decoded) : file;
       if (!insideRoot(resolved)) {
         errors.push(`${repoPath(path.relative(root, file))}: 链接逃出仓库 ${target}`);
       } else if (!existsSync(resolved)) {
         errors.push(`${repoPath(path.relative(root, file))}: 失效链接 ${target}`);
+      } else if (anchor && path.extname(resolved) === ".md") {
+        if (!anchorCache.has(resolved)) anchorCache.set(resolved, markdownAnchorIds(readFileSync(resolved, "utf8")));
+        if (!anchorCache.get(resolved).has(anchor)) {
+          errors.push(`${repoPath(path.relative(root, file))}: 失效章节链接 ${target}`);
+        }
       }
     }
   }
@@ -976,4 +1029,4 @@ if (isMain) {
   }
 }
 
-export { affectedValidationSlices, effectiveSliceFreshness, parseJsonFrontMatterText, validateCurrentViews, validateFeatureDossiers, validateImplementationClaims, validatePostmortems, validateProposalReferences, validateProposals };
+export { affectedValidationSlices, directSourceIds, sourceAffectedIds, effectiveSliceFreshness, loadFeatureDossiers, parseFeatureDossierText, parseJsonFrontMatterText, validateCurrentViews, validateFeatureDossiers, validateImplementationClaims, validatePostmortems, validateProposalReferences, validateProposals, validateRelativeLinks };

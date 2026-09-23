@@ -2,7 +2,7 @@
 
 Zephyr is a desktop AI voice input assistant built with Tauri 2, Rust, Preact, and TypeScript. Windows is the current usable product path; an Apple Silicon macOS path is being brought up in the same repository.
 
-On Windows, Zephyr is not a TSF input method. It is a lightweight helper tool: hold a global shortcut, speak, watch a floating preview, and release to deliver the final cloud ASR transcript into the active app.
+On Windows, Zephyr is not a TSF input method. It is a lightweight helper tool: use a global shortcut, speak, watch a floating preview, and finish to deliver the completed text into the original target app. Fast skips AI polishing; the other three levels organize the recognized text before delivery.
 
 ![Zephyr main interface](docs/picture1.png)
 
@@ -13,7 +13,7 @@ Zephyr focuses on a fast preview-first voice input flow. The core input path sta
 - Windows hold-to-talk global shortcut, default `Ctrl+Alt+Space`.
 - Volcengine bidirectional streaming ASR over WebSocket, default `bigmodel_async`.
 - Windows Preview Mode: partial text appears in a non-focus-stealing floating preinput window.
-- Windows final-text delivery through Unicode `SendInput` by default, without modifying the clipboard.
+- Windows final-text delivery through a single clipboard paste, with an isolated helper that snapshots and conditionally restores clipboard data. See [delivery behavior and current limitations](docs/troubleshooting.md#text-delivery-or-clipboard-compatibility-issues).
 - Windows dynamic shortcut settings with conflict detection.
 - Recognition behavior switches for punctuation, ITN, semantic smoothing, and first-character acceleration.
 - Local history with search, edit, copy, delete, and clear.

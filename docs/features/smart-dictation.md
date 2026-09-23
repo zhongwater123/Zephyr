@@ -1,50 +1,21 @@
----
-{
-  "schemaVersion": 3,
-  "featureId": "FEAT-SMART-DICTATION",
-  "authority": "mvp_contract",
-  "confirmation": {
-    "confirmedBy": "user",
-    "confirmedAt": "2026-08-28",
-    "sourceRef": "Codex task: user described shortcut A as context-aware smart dictation for chat, office writing, and vibe coding on 2026-08-28"
-  },
-  "specStatus": "confirmed",
-  "implementationStatus": "in_progress",
-  "implementationReview": {
-    "status": "deviating",
-    "sourceRevision": "0f6dc06ac3eded7805814e58463aa66203dc409b",
-    "worktreeState": "clean",
-    "reviewedAt": "2026-09-01",
-    "summary": "已在当前 main 的 clean revision 0f6dc06 上重新核对实现：7dc2e45 引入自有剪贴板事务、隔离 zephyr-paste-helper、三态提交仲裁与动态注册格式的受限值快照；当前 revision 继续包含四档智能润色设置 UI，未改变 Fast/三档 LLM 的后端语义。实现仍登记为 deviating：目标环境崩溃证据、真实格式/应用互操作和 helper 故障矩阵尚未关闭，因此本次只修正源码追踪，不升级验证状态。",
-    "knownDeviations": ["实现已绑定当前可解析的 clean revision，但尚无可追溯安装包；2026-08-28 与 2026-08-31 的既有 0xc000041d 失败证据尚未被同等级目标环境矩阵关闭。", "可以锁定并复制的注册格式已按不透明字节保存，但尚未用受控真实剪贴板 owner 验证其恢复后的语义等价；Chromium、Office、图片、文件和延迟渲染格式仍需矩阵验证。", "自动化尚未在真实 helper 进程上完成每阶段强杀、剪贴板占用、并发复制、部分提交和单次 recover。", "helper 缺失或自检失败时仍统一进入 Pending；当前没有独立于 sidecar 的 Phase 0 进程内 Unicode 回退。", "真实运行曾出现 PendingFull 后用户无法找到可操作的待处理入口；重启可清空内存队列，但这不是已验证的产品恢复路径。"]
-  },
-  "validationStatus": "invalidated",
-  "components": ["system.zephyr", "frontend.features", "backend.services", "backend.repositories", "backend.voice-controller", "backend.streaming", "backend.delivery", "backend.shortcut", "backend.incident-vault", "platform.windows"],
-  "decisions": ["ADR-0002", "ADR-0003", "ADR-0004", "ADR-0008", "ADR-0012", "ADR-0013", "ADR-0014", "ADR-0017", "ADR-0018"],
-  "validationSlices": [
-    { "id": "AC-SD-01", "components": ["backend.voice-controller", "backend.streaming"], "requiredEvidence": ["automated", "fault_injection"] },
-    { "id": "AC-SD-02", "components": ["backend.services", "backend.voice-controller", "backend.delivery"], "requiredEvidence": ["automated", "fault_injection"] },
-    { "id": "AC-SD-03", "components": ["backend.services", "backend.delivery"], "requiredEvidence": ["automated", "human_quality_eval", "external_app_interop"] },
-    { "id": "AC-SD-04", "components": ["backend.services", "backend.delivery"], "requiredEvidence": ["automated", "human_quality_eval", "external_app_interop"] },
-    { "id": "AC-SD-05", "components": ["backend.services", "backend.delivery"], "requiredEvidence": ["automated", "human_quality_eval", "external_app_interop"] },
-    { "id": "AC-SD-06", "components": ["backend.shortcut", "backend.voice-controller", "backend.services"], "requiredEvidence": ["automated", "runtime_hook"] },
-    { "id": "AC-SD-07", "components": ["backend.services", "backend.delivery"], "requiredEvidence": ["automated", "fault_injection"] },
-    { "id": "AC-SD-08", "components": ["backend.services", "backend.voice-controller", "backend.delivery"], "requiredEvidence": ["automated", "fault_injection"] },
-    { "id": "AC-SD-09", "components": ["backend.services", "backend.incident-vault"], "requiredEvidence": ["automated", "fault_injection"] },
-    { "id": "AC-SD-10", "components": ["backend.voice-controller", "backend.delivery"], "requiredEvidence": ["automated", "fault_injection", "external_app_interop"] },
-    { "id": "AC-SD-11", "components": ["backend.services"], "requiredEvidence": ["automated"] },
-    { "id": "AC-SD-12", "components": ["frontend.features", "backend.services", "backend.repositories", "platform.windows"], "requiredEvidence": ["automated", "windows_webview2", "restart_persistence"] },
-    { "id": "AC-SD-13", "components": ["backend.shortcut", "backend.services", "backend.voice-controller"], "requiredEvidence": ["automated", "runtime_hook"] },
-    { "id": "AC-SD-14", "components": ["frontend.features", "backend.repositories"], "requiredEvidence": ["automated", "usability_observation", "windows_webview2", "restart_persistence"] },
-    { "id": "AC-SD-15", "components": ["frontend.features", "backend.voice-controller", "backend.delivery", "backend.repositories"], "requiredEvidence": ["automated", "runtime_hook", "external_app_interop", "restart_persistence"] },
-    { "id": "AC-SD-16", "components": ["backend.delivery", "platform.windows"], "requiredEvidence": ["automated", "fault_injection", "external_app_interop"] }
-  ],
-  "evidence": [{"id":"EV-SD-MVP-AUTOMATED-20260828","acceptanceIds":["AC-SD-01","AC-SD-02","AC-SD-03","AC-SD-04","AC-SD-05","AC-SD-06","AC-SD-07","AC-SD-08","AC-SD-09","AC-SD-10","AC-SD-11","AC-SD-12","AC-SD-13"],"acceptanceCoverage":[{"acceptanceId":"AC-SD-01","coverage":"partial"},{"acceptanceId":"AC-SD-02","coverage":"partial"},{"acceptanceId":"AC-SD-03","coverage":"partial"},{"acceptanceId":"AC-SD-04","coverage":"partial"},{"acceptanceId":"AC-SD-05","coverage":"partial"},{"acceptanceId":"AC-SD-06","coverage":"partial"},{"acceptanceId":"AC-SD-07","coverage":"partial"},{"acceptanceId":"AC-SD-08","coverage":"partial"},{"acceptanceId":"AC-SD-09","coverage":"partial"},{"acceptanceId":"AC-SD-10","coverage":"partial"},{"acceptanceId":"AC-SD-11","coverage":"partial"},{"acceptanceId":"AC-SD-12","coverage":"partial"},{"acceptanceId":"AC-SD-13","coverage":"partial"}],"method":"automated","result":"pass","freshness":"current","capabilities":["automated","fault_injection"],"scope":"Rust 181 项库测试、前端 48 项测试、production build、秘密扫描、架构检查和 ASR 边界检查通过；覆盖统一 Prompt、应用上下文数据边界、三档强度、配置迁移、失败兜底、AtomicPaste、History provenance 与热词学习栅栏","testRefs":["cargo test --manifest-path src-tauri/Cargo.toml --lib","src-tauri/src/text_processing/model.rs","src-tauri/src/text_processing/adapter.rs","src-tauri/src/text_processing/unified_prompt_repository.rs","src-tauri/src/config.rs","src-tauri/src/voice_controller/workflow/finalize.rs","src-tauri/src/delivery.rs","src-tauri/src/inject.rs","src-tauri/src/history.rs","src-tauri/src/hotwords.rs","src/features/settings/MoreSettingsPanel.test.tsx","npm test","npm run build","npm run security:secrets","npm run architecture:check","npm run architecture:asr"],"limitations":["未启动真实 Tauri/WebView2 与 Windows 全局快捷键","未使用真实 DeepSeek 凭据进行网络联调","未验证聊天、Office、编码助手和终端输入框互操作","未验证 Windows Credential Manager 重启持久化与内部安装包预置","缺少完整 finalize 竞争与 IncidentVault 拥塞集成故障注入","缺少三档跨应用语料质量评测","dirty worktree evidence 没有不可变 build identity"],"sourceRevision":"c4c3cac5a6680084c607b360eb794987a1e4c831","worktreeState":"dirty","changedPaths":["src-tauri/src/text_processing","src-tauri/resources/prompts/smart_dictation","src-tauri/src/voice_controller","src-tauri/src/delivery.rs","src-tauri/src/inject.rs","src-tauri/src/history.rs","src-tauri/src/hotwords.rs","src-tauri/src/config.rs","src/features/settings","src/app/AppShellV2.tsx"],"environment":"Windows development workspace; Rust tests and happy-dom frontend tests; no immutable package identity","validatedAt":"2026-08-28"},{"id":"EV-SD-WINDOWS-ATOMIC-PASTE-CRASH-20260831","acceptanceIds":["AC-SD-10","AC-SD-15","AC-SD-16"],"acceptanceCoverage":[{"acceptanceId":"AC-SD-10","coverage":"partial"},{"acceptanceId":"AC-SD-15","coverage":"partial"},{"acceptanceId":"AC-SD-16","coverage":"partial"}],"method":"manual","result":"fail","freshness":"current","capabilities":["runtime_hook","external_app_interop"],"scope":"真实 Windows Tauri 开发运行中，13 字/39 bytes 的 provider final、relay、aggregate 与 delivery payload 哈希完全一致；进入 delivery_inject 后 tokio-rt-worker 栈溢出，进程以 0xc000041d 退出。2026-08-28 的较长文本运行也在相同边界发生同类崩溃，说明故障不依赖长文本、ASR 聚合或 LLM 润色。","limitations":["现有日志只定位到 Delivery/AtomicPaste 边界，尚无 native crash dump 或 OleGetClipboard、SendInput、OleSetClipboard、OleFlushClipboard 的逐步轨迹，不能仅凭该证据断言具体栈溢出指令。"],"sourceRevision":"41b8702177692aae88cdf434f22e5c6b26577faa","worktreeState":"clean","environment":"Windows development machine; npm run tauri dev; real global trigger and external editable target; revision observed immediately after the run","validatedAt":"2026-08-31"}],
-  "impactAssessments": []
-}
----
-
 # 场景感知智能成稿
+
+## 快速定位
+
+- 用户要什么：[用户目标](#用户目标)、[验收场景](#验收场景)与[明确不规定的实现](#明确不规定的实现)。
+- 当前做到哪里、还缺什么：[验证状态](#验证状态)集中说明实现偏差、目标环境失败和待验证范围。
+- 开始修改前：[局部假设](#局部假设)中的开放问题；只有触及时序或边界时才展开[架构决策](#架构决策)。
+- 查代码或追溯证据：[当前实现入口](#当前实现入口)与文末[追踪元数据](#追踪元数据)。
+
+
+## 验证状态
+
+当前实现状态为 `in_progress`，验证状态为 `invalidated`。在 clean revision `0f6dc06ac3eded7805814e58463aa66203dc409b` 上复核可见：动态注册格式不再仅因名称不在固定名单而被拒绝；能够成为 Zephyr 自有、受限且可重建值的格式进入隔离 helper 事务，无法证明可安全保存时仍在覆盖前失败关闭，SmartDictation 单行才允许不触碰剪贴板的安全输入降级。该 clean revision 追踪修复不新增正式验证证据，也不关闭既有 Windows 崩溃、真实互操作或故障注入偏差。
+
+
+现有自动化证据不具备 `human_quality_eval` 或 `usability_observation` 能力，因此不能回答“用户是否感到明显润色”“三档是否可预测”或“结果是否比原文更可用”。这些问题属于未完成的产品验证，不应再用链路测试通过来代替。
+
+仍未完成：把当前修复形成 clean revision 和可追踪安装包；在受控 clipboard owner 上验证已知结构、动态注册值、图片、文件和无法物化格式的逐格式恢复等价；在真实 helper 进程上覆盖每个阶段强杀、超时、剪贴板占用、部分提交和单次 recover；验证记事本、浏览器/WebView2、Word/Outlook、VS Code/Cursor 和终端；确认 PendingFull 时用户始终能找到并处理队列而无需重启；执行 1–2 分钟长语音并复核 ASR/润色/Delivery 哈希、单次提交、恢复规则和主进程存活；完成真实 DeepSeek 成稿质量评测、Windows Credential Manager 重启持久化、覆盖安装以及 IncidentVault 拥塞故障注入。目标环境崩溃关闭前不得恢复为 `partial`，缺少完整证据时不得升级为 `validated` 或发布完成。
 
 ## 用户目标
 
@@ -164,15 +135,6 @@ MVP 面向线下分发的公司内部员工。员工不负责提供、输入、�
 
 Bootstrap 为首次交付和 Pending 重发注入同一个 `ClipboardTransactionService`。它用异步互斥锁覆盖 helper 自检、捕获、发布、提交、500ms 载荷保留、恢复及最多一次 recover；显式复制不取锁。主进程通过 stdin 单请求和 stdout NDJSON 驱动 `zephyr-paste-helper`，按最后可信阶段仲裁 `NotSubmitted | Submitted | Unknown`。helper 按值验证并保存已解析的已知格式，以及能够同步物化、锁定并通过大小边界的动态注册 `HGLOBAL`；格式名称仍随原始字节一起保存，以便恢复 helper 重新注册。它使用当前用户 DPAPI 和 UUID 事务文件，发布私有标记与 Unicode 文本，并在目标 HWND/PID/创建时间/规范化 EXE/前台身份复验后发送一次 Ctrl+V。恢复在同一次剪贴板锁内重验 sequence、标记和指纹；竞争变化只跳过恢复。捕获在覆盖前明确失败且文本为单行时，同一隔离 helper 改用 Unicode 输入；多行不模拟 Enter。生产自动交付主进程不再含 OLE、Win32 剪贴板写入或 `SendInput`。
 
-## 验证状态
-
-当前实现状态为 `in_progress`，验证状态为 `invalidated`。在 clean revision `0f6dc06ac3eded7805814e58463aa66203dc409b` 上复核可见：动态注册格式不再仅因名称不在固定名单而被拒绝；能够成为 Zephyr 自有、受限且可重建值的格式进入隔离 helper 事务，无法证明可安全保存时仍在覆盖前失败关闭，SmartDictation 单行才允许不触碰剪贴板的安全输入降级。该 clean revision 追踪修复不新增正式验证证据，也不关闭既有 Windows 崩溃、真实互操作或故障注入偏差。
-
-
-现有自动化证据不具备 `human_quality_eval` 或 `usability_observation` 能力，因此不能回答“用户是否感到明显润色”“三档是否可预测”或“结果是否比原文更可用”。这些问题属于未完成的产品验证，不应再用链路测试通过来代替。
-
-仍未完成：把当前修复形成 clean revision 和可追踪安装包；在受控 clipboard owner 上验证已知结构、动态注册值、图片、文件和无法物化格式的逐格式恢复等价；在真实 helper 进程上覆盖每个阶段强杀、超时、剪贴板占用、部分提交和单次 recover；验证记事本、浏览器/WebView2、Word/Outlook、VS Code/Cursor 和终端；确认 PendingFull 时用户始终能找到并处理队列而无需重启；执行 1–2 分钟长语音并复核 ASR/润色/Delivery 哈希、单次提交、恢复规则和主进程存活；完成真实 DeepSeek 成稿质量评测、Windows Credential Manager 重启持久化、覆盖安装以及 IncidentVault 拥塞故障注入。目标环境崩溃关闭前不得恢复为 `partial`，缺少完整证据时不得升级为 `validated` 或发布完成。
-
 ## 澄清历史
 
 - 2026-08-28：内部测试打包改为在编译期注入共享 DeepSeek 凭据，员工安装后无需配置 Key；构建门禁在凭据缺失时失败，客户端可提取凭据的边界仅适用于当前受控小范围测试。
@@ -196,3 +158,55 @@ Bootstrap 为首次交付和 Pending 重发注入同一个 `ClipboardTransaction
 - 2026-08-31：用户确认智能润色控件采用四档磁吸像素能量轨道与滚动式档位响应动画：顶部为“模块名称 + 当前档位”的紧凑结构，轨道两端固定英文 `Faster` / `Smarter`，仍然只有四个真实输出档位。拖拽视觉连续但松手磁吸到离散档位，一次拖拽只提交一次配置；越接近 `Smarter` 像素越密、越亮、运动越活跃，`Fast` 不点亮轨道而最高档铺满轨道，滑块右侧不点亮。该轮只调整设置界面及其交互反馈，不改变四档后端语义、Prompt 或模型处理策略，因此不新增 ADR；`CI-SD-02` 关于“连续视觉不得在后端静默压回粗粒度档位”的约束继续有效，本次实现通过“仅点亮跨度连续、密度与强度按档位阶跃、提交值恒为 0–3”来满足该约束。
 - 2026-09-01：真实运行在复制普通 Chromium 文本后重复进入 `clipboard_snapshot_unsupported`，确认可保存的注册元数据与 Unicode/HTML 文本并存。用户确认正常输入可用性优先于机械格式名单；能够成为应用自有值的格式不得仅因身份未知而被拒绝，剪贴板确实无法安全保存时单行文本先使用不触碰剪贴板的安全输入。
 - 2026-09-01：用户在真实 Windows 窗口中逐轮评审智能润色控件后，确认以下界面契约修订。**四档文案改为**：极速模式／适合高频短对话、轻微整理／Zephyr轻微整理、自然表达／让表达更顺，合适时自动整理要点。、理清重点／深度整理优化；原 `Fast` 名称与“快速响应，仅识别原话”文案不再使用。**信息密度**：删除“说完后，希望得到怎样的文字？”与“选择更快直出…”两句引导语，取消常驻的四档标签行，档位名与说明合并到标题行内的同一条滚动纸带，模块只显示当前档位。**极速模式确立为独立模式的视觉表达**：自滑块向右的短促蓝色羽流、蓝色档位名、最快喷射与最短尾迹，点亮面积不超过轻微整理——这是对 `ASM-SD-11`（Fast 是 ASR 直出模式而非最低润色强度）的可视化，而非新增后端语义。**保存状态改为对用户完全不可见**（取消光晕与控件禁用），取代上一轮“以节点光晕表达保存中”的表述，理由是禁用控件会打断用户连续操作。**滚动切换时长定为 380ms**，超出原先建议的 120–160ms 区间，因为在该区间内方向感来不及被察觉。以上仅涉及设置界面与其交互反馈，不改变四档后端语义、Prompt 或模型处理策略，因此仍不新增 ADR。
+
+## 追踪元数据
+
+<details id="dossier-metadata">
+<summary>追踪元数据：revision、验收映射与验证证据（按需展开）</summary>
+
+```json
+{
+  "schemaVersion": 3,
+  "featureId": "FEAT-SMART-DICTATION",
+  "authority": "mvp_contract",
+  "confirmation": {
+    "confirmedBy": "user",
+    "confirmedAt": "2026-08-28",
+    "sourceRef": "Codex task: user described shortcut A as context-aware smart dictation for chat, office writing, and vibe coding on 2026-08-28"
+  },
+  "specStatus": "confirmed",
+  "implementationStatus": "in_progress",
+  "implementationReview": {
+    "status": "deviating",
+    "sourceRevision": "0f6dc06ac3eded7805814e58463aa66203dc409b",
+    "worktreeState": "clean",
+    "reviewedAt": "2026-09-01",
+    "summary": "已在当前 main 的 clean revision 0f6dc06 上重新核对实现：7dc2e45 引入自有剪贴板事务、隔离 zephyr-paste-helper、三态提交仲裁与动态注册格式的受限值快照；当前 revision 继续包含四档智能润色设置 UI，未改变 Fast/三档 LLM 的后端语义。实现仍登记为 deviating：目标环境崩溃证据、真实格式/应用互操作和 helper 故障矩阵尚未关闭，因此本次只修正源码追踪，不升级验证状态。",
+    "knownDeviations": ["实现已绑定当前可解析的 clean revision，但尚无可追溯安装包；2026-08-28 与 2026-08-31 的既有 0xc000041d 失败证据尚未被同等级目标环境矩阵关闭。", "可以锁定并复制的注册格式已按不透明字节保存，但尚未用受控真实剪贴板 owner 验证其恢复后的语义等价；Chromium、Office、图片、文件和延迟渲染格式仍需矩阵验证。", "自动化尚未在真实 helper 进程上完成每阶段强杀、剪贴板占用、并发复制、部分提交和单次 recover。", "helper 缺失或自检失败时仍统一进入 Pending；当前没有独立于 sidecar 的 Phase 0 进程内 Unicode 回退。", "真实运行曾出现 PendingFull 后用户无法找到可操作的待处理入口；重启可清空内存队列，但这不是已验证的产品恢复路径。"]
+  },
+  "validationStatus": "invalidated",
+  "components": ["system.zephyr", "frontend.features", "frontend.polish-setting", "backend.services", "backend.repositories", "backend.voice-controller", "backend.streaming", "backend.delivery", "backend.shortcut", "backend.incident-vault", "platform.windows"],
+  "decisions": ["ADR-0002", "ADR-0003", "ADR-0004", "ADR-0008", "ADR-0012", "ADR-0013", "ADR-0014", "ADR-0017", "ADR-0018"],
+  "validationSlices": [
+    { "id": "AC-SD-01", "components": ["backend.voice-controller", "backend.streaming"], "requiredEvidence": ["automated", "fault_injection"] },
+    { "id": "AC-SD-02", "components": ["backend.services", "backend.voice-controller", "backend.delivery"], "requiredEvidence": ["automated", "fault_injection"] },
+    { "id": "AC-SD-03", "components": ["backend.services", "backend.delivery"], "requiredEvidence": ["automated", "human_quality_eval", "external_app_interop"] },
+    { "id": "AC-SD-04", "components": ["backend.services", "backend.delivery"], "requiredEvidence": ["automated", "human_quality_eval", "external_app_interop"] },
+    { "id": "AC-SD-05", "components": ["backend.services", "backend.delivery"], "requiredEvidence": ["automated", "human_quality_eval", "external_app_interop"] },
+    { "id": "AC-SD-06", "components": ["backend.shortcut", "backend.voice-controller", "backend.services"], "requiredEvidence": ["automated", "runtime_hook"] },
+    { "id": "AC-SD-07", "components": ["backend.services", "backend.delivery"], "requiredEvidence": ["automated", "fault_injection"] },
+    { "id": "AC-SD-08", "components": ["backend.services", "backend.voice-controller", "backend.delivery"], "requiredEvidence": ["automated", "fault_injection"] },
+    { "id": "AC-SD-09", "components": ["backend.services", "backend.incident-vault"], "requiredEvidence": ["automated", "fault_injection"] },
+    { "id": "AC-SD-10", "components": ["backend.voice-controller", "backend.delivery"], "requiredEvidence": ["automated", "fault_injection", "external_app_interop"] },
+    { "id": "AC-SD-11", "components": ["backend.services"], "requiredEvidence": ["automated"] },
+    { "id": "AC-SD-12", "components": ["frontend.features", "backend.services", "backend.repositories", "platform.windows"], "requiredEvidence": ["automated", "windows_webview2", "restart_persistence"] },
+    { "id": "AC-SD-13", "components": ["backend.shortcut", "backend.services", "backend.voice-controller"], "requiredEvidence": ["automated", "runtime_hook"] },
+    { "id": "AC-SD-14", "components": ["frontend.polish-setting", "frontend.features", "backend.repositories"], "requiredEvidence": ["automated", "usability_observation", "windows_webview2", "restart_persistence"] },
+    { "id": "AC-SD-15", "components": ["frontend.features", "backend.voice-controller", "backend.delivery", "backend.repositories"], "requiredEvidence": ["automated", "runtime_hook", "external_app_interop", "restart_persistence"] },
+    { "id": "AC-SD-16", "components": ["backend.delivery", "platform.windows"], "requiredEvidence": ["automated", "fault_injection", "external_app_interop"] }
+  ],
+  "evidence": [{"id":"EV-SD-MVP-AUTOMATED-20260828","acceptanceIds":["AC-SD-01","AC-SD-02","AC-SD-03","AC-SD-04","AC-SD-05","AC-SD-06","AC-SD-07","AC-SD-08","AC-SD-09","AC-SD-10","AC-SD-11","AC-SD-12","AC-SD-13"],"acceptanceCoverage":[{"acceptanceId":"AC-SD-01","coverage":"partial"},{"acceptanceId":"AC-SD-02","coverage":"partial"},{"acceptanceId":"AC-SD-03","coverage":"partial"},{"acceptanceId":"AC-SD-04","coverage":"partial"},{"acceptanceId":"AC-SD-05","coverage":"partial"},{"acceptanceId":"AC-SD-06","coverage":"partial"},{"acceptanceId":"AC-SD-07","coverage":"partial"},{"acceptanceId":"AC-SD-08","coverage":"partial"},{"acceptanceId":"AC-SD-09","coverage":"partial"},{"acceptanceId":"AC-SD-10","coverage":"partial"},{"acceptanceId":"AC-SD-11","coverage":"partial"},{"acceptanceId":"AC-SD-12","coverage":"partial"},{"acceptanceId":"AC-SD-13","coverage":"partial"}],"method":"automated","result":"pass","freshness":"current","capabilities":["automated","fault_injection"],"scope":"Rust 181 项库测试、前端 48 项测试、production build、秘密扫描、架构检查和 ASR 边界检查通过；覆盖统一 Prompt、应用上下文数据边界、三档强度、配置迁移、失败兜底、AtomicPaste、History provenance 与热词学习栅栏","testRefs":["cargo test --manifest-path src-tauri/Cargo.toml --lib","src-tauri/src/text_processing/model.rs","src-tauri/src/text_processing/adapter.rs","src-tauri/src/text_processing/unified_prompt_repository.rs","src-tauri/src/config.rs","src-tauri/src/voice_controller/workflow/finalize.rs","src-tauri/src/delivery.rs","src-tauri/src/inject.rs","src-tauri/src/history.rs","src-tauri/src/hotwords.rs","src/features/settings/MoreSettingsPanel.test.tsx","npm test","npm run build","npm run security:secrets","npm run architecture:check","npm run architecture:asr"],"limitations":["未启动真实 Tauri/WebView2 与 Windows 全局快捷键","未使用真实 DeepSeek 凭据进行网络联调","未验证聊天、Office、编码助手和终端输入框互操作","未验证 Windows Credential Manager 重启持久化与内部安装包预置","缺少完整 finalize 竞争与 IncidentVault 拥塞集成故障注入","缺少三档跨应用语料质量评测","dirty worktree evidence 没有不可变 build identity"],"sourceRevision":"c4c3cac5a6680084c607b360eb794987a1e4c831","worktreeState":"dirty","changedPaths":["src-tauri/src/text_processing","src-tauri/resources/prompts/smart_dictation","src-tauri/src/voice_controller","src-tauri/src/delivery.rs","src-tauri/src/inject.rs","src-tauri/src/history.rs","src-tauri/src/hotwords.rs","src-tauri/src/config.rs","src/features/settings","src/app/AppShellV2.tsx"],"environment":"Windows development workspace; Rust tests and happy-dom frontend tests; no immutable package identity","validatedAt":"2026-08-28"},{"id":"EV-SD-WINDOWS-ATOMIC-PASTE-CRASH-20260831","acceptanceIds":["AC-SD-10","AC-SD-15","AC-SD-16"],"acceptanceCoverage":[{"acceptanceId":"AC-SD-10","coverage":"partial"},{"acceptanceId":"AC-SD-15","coverage":"partial"},{"acceptanceId":"AC-SD-16","coverage":"partial"}],"method":"manual","result":"fail","freshness":"current","capabilities":["runtime_hook","external_app_interop"],"scope":"真实 Windows Tauri 开发运行中，13 字/39 bytes 的 provider final、relay、aggregate 与 delivery payload 哈希完全一致；进入 delivery_inject 后 tokio-rt-worker 栈溢出，进程以 0xc000041d 退出。2026-08-28 的较长文本运行也在相同边界发生同类崩溃，说明故障不依赖长文本、ASR 聚合或 LLM 润色。","limitations":["现有日志只定位到 Delivery/AtomicPaste 边界，尚无 native crash dump 或 OleGetClipboard、SendInput、OleSetClipboard、OleFlushClipboard 的逐步轨迹，不能仅凭该证据断言具体栈溢出指令。"],"sourceRevision":"41b8702177692aae88cdf434f22e5c6b26577faa","worktreeState":"clean","environment":"Windows development machine; npm run tauri dev; real global trigger and external editable target; revision observed immediately after the run","validatedAt":"2026-08-31"}],
+  "impactAssessments": []
+}
+```
+</details>

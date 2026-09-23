@@ -4,6 +4,69 @@
 
 # 运行时与部署视图
 
+## 使用范围与源码核对入口
+
+本页的整体复核状态仍为 `stale`。下方“智能成稿交付链路”局部核对到源码 `98af260f2336b2be2dbd0aafae74eac992dd19e3`（2026-09-23）；其余录音、快捷键、配置和部署图保留为可展开的历史导航。局部源码核对不升级本页为 `reviewed`，也不证明 Windows 目标环境验收通过。
+
+| 要判断的行为 | 源码入口与核对范围 |
+| --- | --- |
+| Fast、润色失败兜底与最终交付意图 | [finalize workflow](../../src-tauri/src/voice_controller/workflow/finalize.rs)：冻结 final、选择输出、申请提交授权、处理回执 |
+| 实际选择哪种交付方式 | [DeliveryService](../../src-tauri/src/delivery.rs)：SmartDictation 请求 ClipboardPaste，Legacy 才沿用 requested mode |
+| helper 调用、串行化与安全降级 | [ClipboardTransactionService](../../src-tauri/src/clipboard_transaction.rs)：自检、事务锁、三态仲裁、恢复及受限单行 Unicode 回退 |
+| Pending 是否重新润色或自动重试 | [pending workflow](../../src-tauri/src/voice_controller/workflow/pending.rs)：使用保留文本与 intent/provenance，由用户主动交付 |
+
+产品完成判断见[智能成稿验证状态](../features/smart-dictation.md#验证状态)。`Submitted` 是输入事件提交回执，不证明目标应用内部的编辑控件已插入文字；[浏览器输入缺陷 #13](https://github.com/zhongwater123/Zephyr/issues/13)仍需目标环境验证。
+
+## 智能成稿交付链路
+
+[component:backend.services] [component:backend.delivery] [component:backend.voice-controller]
+
+```mermaid
+sequenceDiagram
+    participant FIN as Finalize workflow
+    participant LLM as Text processor
+    participant ACT as Voice Actor
+    participant DEL as DeliveryService
+    participant TX as ClipboardTransactionService
+    participant HELP as Paste helper
+    participant STORE as History / Pending
+    FIN->>FIN: 冻结完整 ASR final
+    alt Fast
+        FIN->>FIN: 保留原文 / asr_direct
+    else 三档润色
+        FIN->>LLM: 冻结原文与处理计划
+        LLM-->>FIN: 最终文本或处理错误
+        FIN->>FIN: 非取消错误选择原文 / asr_fallback
+    end
+    FIN->>DEL: 校验文本与原目标
+    FIN->>ACT: ReadyToInject
+    ACT-->>FIN: 授权或取消
+    opt 校验通过且获准提交
+        FIN->>DEL: inject_with_intent(SmartDictation)
+        DEL->>TX: ClipboardPaste 请求
+        TX->>TX: 串行事务与 helper 自检
+        TX->>HELP: Deliver
+        HELP-->>TX: 阶段事件与回执
+        TX-->>DEL: 提交状态与恢复状态
+        DEL-->>FIN: 回执或错误
+        alt Submitted
+            FIN->>STORE: 按策略提交历史与 provenance
+            Note over FIN,STORE: 当前代码记为交付完成；不证明编辑器已插入文本
+        else NotSubmitted 或错误
+            FIN->>STORE: Pending / Retryable
+        else Unknown
+            FIN->>STORE: Pending / MayHaveBeenSubmitted
+            Note over FIN,STORE: 禁止自动重放，由用户检查目标
+        end
+    end
+```
+
+Finalize 在申请授权前及收到授权回执后检查取消；授权或取消检查失败时不调用交付执行器。捕获明确失败且尚未写入剪贴板时，单行文本才可能通过 helper 改走 Unicode；helper 无法启动时没有独立进程内回退。恢复失败或被并发复制打断不意味着可以再次输入。
+
+<details>
+<summary>历史全链路视图：录音、快捷键、Pending、配置、部署与异常恢复（尚未整体复核）</summary>
+
+
 ## 语音输入主链路
 
 [component:backend.shortcut] [component:backend.voice-controller] [component:backend.streaming] [component:frontend.overlay] [component:backend.delivery]
@@ -94,7 +157,7 @@ sequenceDiagram
     Note over VC,FIN: reducer 是唯一控制状态迁移入口；过期结果无副作用
 ```
 
-该图描述当前实现。`VoiceRuntime` 只保存 desired state、availability、阶段、当前 Session/Activation、revision、取消状态和指标，不保存 Recorder、Injector、Provider task 或 SessionResources。Runtime 由 Voice Actor mailbox task 按值持有，纯 reducer 产生 Effects；start/finalize/pending 和 Streaming worker 均不能访问 Runtime。Presenter 是唯一 Tauri 状态事件与 Overlay 出口，流式字符数只是展示进度，权威 `VoiceStatusSnapshot` 只由 Actor 发布。
+以下解释属于本图绑定的历史源码快照。`VoiceRuntime` 只保存 desired state、availability、阶段、当前 Session/Activation、revision、取消状态和指标，不保存 Recorder、Injector、Provider task 或 SessionResources。Runtime 由 Voice Actor mailbox task 按值持有，纯 reducer 产生 Effects；start/finalize/pending 和 Streaming worker 均不能访问 Runtime。Presenter 是唯一 Tauri 状态事件与 Overlay 出口，流式字符数只是展示进度，权威 `VoiceStatusSnapshot` 只由 Actor 发布。
 
 ### 快捷键录入与提交
 
@@ -271,7 +334,7 @@ flowchart LR
     exe -->|"TLS / HTTPS，可选"| agent["DeepSeek-compatible Agent"]
 ```
 
-应用是 Windows-only 单机部署。开发时 Vite 运行在 localhost:1420；生产包只加载本地前端资源。
+本部署图仅覆盖历史 Windows 路径，未表示当前 macOS bootstrap 或隔离 paste helper；平台状态见 [macOS Dossier](../features/macos-runnable-slice.md)。开发时 Vite 运行在 localhost:1420；生产包只加载本地前端资源。
 
 ## 异常恢复旁路
 
@@ -303,3 +366,5 @@ partial checkpoint 最多每 500ms 一次；provider canonical final 在成功�
 成功交付时，正式历史提交成功或历史被策略关闭都会删除恢复材料；正式历史写入失败则保留材料并记录 `history_write_failed`。失败材料默认 7 天，内容无关聚合默认 30 天。启动时未结束会话转为 `interrupted`：只有持久化音频子授权的 `.pcm.part` 会封存为 `truncated`，孤儿和未授权文件被删除。panic emergency 合法行导入后移除，坏行或失败行留待重试。
 
 前端 History Dialog 通过独立 `incidentApi` 聚合恢复项。音频以二进制 IPC 转 WAV；Blob URL 在替换和卸载时撤销。诊断 ZIP 默认不含文本、音频或普通日志；勾选文本只加入 partial/final，不隐式加入 target app。普通日志选项当前截取最近日志尾部、上限 256KB，并统一脱敏。
+
+</details>

@@ -49,38 +49,19 @@
 
 ### 版本控制授权边界
 
-编辑文件的授权不包含任何 Git 集成授权。除非用户在当前请求中明确要求对应动作，Agent 不得执行：
+[AGENTS.md 的交付与 Git 授权规则](../../AGENTS.md#human-controlled-version-control-and-parallel-agent-delivery)是唯一执行入口，包含持续任务授权、编辑前检查、既有修改保护、工作区隔离和交付要求。本手册只提供例子，不维护第二套授权清单。
 
-- `git add`、`git commit`；
-- `git pull`、`git push`；
-- `git merge`、`git rebase`、`git cherry-pick`；
-- 创建或删除分支、tag，或切换共享 checkout 的分支；
-- 创建 PR、release，或使用管理员权限绕过 branch protection / required checks。
-
-授权按动作独立判断：“修改”不等于“暂存”，“暂存”不等于“提交”，“提交”不等于“推送”。历史会话中的授权、当前账户具有管理员权限、仓库允许 direct push、远端链接需要生效、CI 需要触发，均不能替代当次明确授权。用户表达不清时，默认把完成的修改留在工作区并报告，不把方便收尾当成扩大权限的理由。
-
-若用户当次明确要求提交或推送，Agent 必须在动作前重新检查精确 diff、分支、worktree、remote 和所需检查。保护分支若需要管理员 bypass，应先报告将被绕过的规则；只有用户已经明确接受该次 bypass 时才可继续。任何“提交并推送”之外的远端动作仍需单独授权。
+| 持续任务中的情况 | 处理方式 |
+| --- | --- |
+| 用户要求“只改本地”，随后补充验收细节 | 继续实现与检查，交付本地 diff |
+| 用户明确授权提交本次修复，随后补充同一修复的细节或询问进度 | 提交授权在原仓库、分支和范围内持续有效，无需因新消息再次确认 |
+| 同一任务发生上下文压缩或交接 | 保留已明确的动作、范围和交付终点；交接不新增权限 |
+| 已授权提交，下一步希望推送或创建 PR | 这些动作超出原授权，保留已完成成果并说明所需的额外授权 |
+| 目标仓库、分支、任务范围改变，或用户撤回授权 | 重新核对受影响动作；旧授权不扩展到新目标 |
 
 ### 工作区与并行写入
 
-所有指向同一 checkout 的会话共享 `HEAD`、索引和未提交文件，因此同一个 checkout 同时只能有一个写入 Agent。多个 Agent 可以并行只读分析；并行写入必须为每个 Agent 分配独立 Git worktree，通常由 Codex Worktree 工作流或用户明确安排。分支名本身不隔离文件，禁止在共享 checkout 中通过 `git switch`、`git checkout` 或 `git switch -c` 模拟隔离。
-
-开始编辑前必须运行：
-
-```powershell
-git rev-parse --show-toplevel
-git worktree list --porcelain
-git status --short --branch
-```
-
-确认当前路径确实是分配给该任务的 workspace。已有未提交修改一律视为用户所有：
-
-- 先识别是否与当前任务重叠；
-- 不为了获得 clean tree 而 reset、stash、覆盖、暂存或提交；
-- 能确定不重叠时可以在用户指定 workspace 中继续，否则保持只读并报告冲突，或使用用户/Codex 分配的独立 worktree；
-- 一个 Agent 完成后可以留下 dirty worktree，下一位 Agent 必须基于真实 diff 判断，而不是假设这些修改可以接管或清理。
-
-Agent 完成编辑后运行与风险匹配的检查，并向维护者报告：修改文件、验证结果、失败或未覆盖的目标环境，以及 `git status`。默认保持文件 unstaged/uncommitted。只有用户明确要求时才执行后续 Git 动作；不得创建 commit 只为让工作树恢复干净。
+按 AGENTS 检查分配的 checkout 和真实 diff。多个只读分析可以并行；并行写入使用各自独立 worktree，同一 checkout 保持一个写入者。局部修改交付后可以保留 dirty worktree，下一位写入者先识别既有修改及重叠范围。
 
 ### 项目状态与文档权限
 
@@ -109,7 +90,7 @@ npm run architecture:impact -- --base origin/main
 
 脚本合并已暂存、未暂存、未跟踪文件和可选 Git base diff。源码命中组件后沿 `dependsOn` 反向传播，并计算相关 Dossier 验收切片的 `effectiveFreshness`。输出分为主 Dossier 候选、条件阅读的 View/ADR 和仅审计的证据新鲜度；开发者按任务实际边界选择，不递归阅读全部候选。脚本不修改 Dossier；`partial` / `unverified` 只告警，只有已声明 `validated` 且缺少重新验证或有效 `impactAssessment` 时阻断门禁。
 
-默认输出只显示路由和按 Feature 聚合的审计摘要；需要调查传播原因时才使用 `npm run architecture:impact -- --verbose`（可与 `--base origin/main` 组合）展开逐组件和逐验收切片明细。
+默认阅读路由只列直接命中组件的 View/ADR；依赖传播仍参与验收证据审计，间接组件的文档在 `--verbose` 展开。默认输出只显示路由和按 Feature 聚合的审计摘要；需要调查传播原因时才使用 `npm run architecture:impact -- --verbose`（可与 `--base origin/main` 组合）展开逐组件和逐验收切片明细。
 
 ### 2. 设计中：隔离 Proposed
 

@@ -8,6 +8,7 @@
 | `frontend.entry` [component:frontend.entry] | 按窗口查询参数动态装载主界面或轻量悬浮窗 | [main.tsx](../../src/main.tsx) | [前端 L3](c4-components-frontend.md) |
 | `frontend.shell` [component:frontend.shell] | 主窗口布局、配置快照、全局语音状态和通知 | [AppShell](../../src/app/AppShellV2.tsx), [revision hook](../../src/app/useRevisionedConfigMutation.ts) | [前端 L3](c4-components-frontend.md) |
 | `frontend.features` [component:frontend.features] | History、Hotwords、Pending、Settings 的局部交互，以及有焦点的快捷键编辑意图与本地反馈状态 | [features](../../src/features) | [前端 L3](c4-components-frontend.md), [非规范性实现指南](shortcut-editing.md), [ADR-0010](adr/0010-separate-focused-shortcut-editing.md) |
+| `frontend.polish-setting` [component:frontend.polish-setting] | 四档润色控件、手势提交与回滚、可访问性和像素反馈；由 SettingsSidebar 装配 | [PolishLevelSetting](../../src/features/settings/PolishLevelSetting.tsx), [轨道数学](../../src/features/settings/polishTrackMath.ts), [像素渲染](../../src/features/settings/polishFieldRenderer.ts) | [智能成稿契约](../features/smart-dictation.md#验收场景) |
 | `frontend.presentation` [component:frontend.presentation] | 共享样式和按需加载的 Three.js ASCII 视觉 bundle | [styles](../../src/styles.css), [ZephyrAsciiField](../../src/ZephyrAsciiField.tsx) | [前端 L3](c4-components-frontend.md) |
 | `frontend.overlay` [component:frontend.overlay] | 仅展示定向的预输入 payload，不持有敏感配置能力 | [PreInputOverlay](../../src/preinput/PreInputOverlay.tsx) | [前端 L3](c4-components-frontend.md), [运行时](runtime-views.md) |
 | `frontend.ipc` [component:frontend.ipc] | Tauri command 的类型化调用面、DTO 和前端安全模型 | [IPC client](../../src/ipc/client.ts), [domain](../../src/domain.ts), [security model](../../src/security-model.ts) | [容器图](c4-container.md) |
@@ -28,9 +29,11 @@
 
 ## 机器可读元数据
 
-Schema v2 为每个组件记录 `status`、`owner`、`dependsOn`、`publicContracts` 和 `changeTriggers`。这些字段不在人工表格中重复展开；请直接查看 [code-map.json](code-map.json) 或运行 `npm run architecture:impact`。
+Schema v3 为每个组件记录 `status`、`owner`、`dependsOn`、`publicContracts` 和 `changeTriggers`。这些字段不在人工表格中重复展开；请直接查看 [code-map.json](code-map.json) 或运行 `npm run architecture:impact`。
 
-影响分析先匹配源码，再沿反向依赖传播。例如 `backend.streaming` 变化会提示复核依赖它的 `backend.voice-controller` 和更上层装配边界。
+阅读路由使用直接命中的组件；润色控件及其测试单独映射到 `frontend.polish-setting`，其余功能交互仍归 `frontend.features`。新增 settings 文件需要在代码地图中登记，生产源码覆盖检查会提示遗漏。SettingsSidebar 对润色控件的依赖仍保留，因此相关上层验收继续进入保守审计；精确路由不等于其他验收已经证明不受影响。
+
+证据审计先匹配源码，再沿反向依赖传播。例如 `backend.streaming` 变化会提示复核依赖它的 `backend.voice-controller` 和更上层装配边界。
 
 ## 依赖方向
 

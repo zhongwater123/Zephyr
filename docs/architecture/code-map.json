@@ -101,7 +101,21 @@
       "name": "Feature modules",
       "kind": "component-group",
       "source": [
-        "src/features"
+        "src/features/history",
+        "src/features/hotwords",
+        "src/features/pending",
+        "src/features/shortcut",
+        "src/features/settings/BehaviorSwitch.tsx",
+        "src/features/settings/ModalShell.tsx",
+        "src/features/settings/MoreSettingsPanel.test.tsx",
+        "src/features/settings/MoreSettingsPanel.tsx",
+        "src/features/settings/OptionPoolRenderer.test.tsx",
+        "src/features/settings/OptionPoolRenderer.tsx",
+        "src/features/settings/PersonalizationPanel.tsx",
+        "src/features/settings/SettingsSidebar.test.tsx",
+        "src/features/settings/SettingsSidebar.tsx",
+        "src/features/settings/useAsrOptionPool.test.tsx",
+        "src/features/settings/useAsrOptionPool.ts"
       ],
       "docs": [
         "docs/architecture/c4-components-frontend.md",
@@ -119,11 +133,40 @@
       "owner": "frontend-maintainers",
       "status": "active",
       "dependsOn": [
-        "frontend.ipc"
+        "frontend.ipc",
+        "frontend.polish-setting"
       ],
       "publicContracts": [
         "Feature-owned loading, notice, form and editing state",
         "Focused shortcut editing intent and local feedback state"
+      ]
+    },
+    {
+      "id": "frontend.polish-setting",
+      "name": "Polish level interaction",
+      "kind": "component",
+      "source": [
+        "src/features/settings/PolishLevelSetting.tsx",
+        "src/features/settings/polishFieldRenderer.ts",
+        "src/features/settings/polishTrackMath.ts",
+        "src/features/settings/PolishLevelSetting.test.tsx",
+        "src/features/settings/polishTrackMath.test.ts"
+      ],
+      "docs": [
+        "docs/architecture/code-map.md"
+      ],
+      "adrs": [],
+      "changeTriggers": [
+        "四档选择、提交回滚、键盘与视觉反馈的用户行为变化"
+      ],
+      "owner": "frontend-maintainers",
+      "status": "active",
+      "dependsOn": [
+        "frontend.ipc"
+      ],
+      "publicContracts": [
+        "Four discrete polish levels and one commit per gesture",
+        "Controlled selection, rollback and accessible feedback"
       ]
     },
     {

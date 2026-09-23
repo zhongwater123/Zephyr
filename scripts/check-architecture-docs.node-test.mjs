@@ -11,6 +11,10 @@ import Ajv2020 from "ajv/dist/2020.js";
 import {
   effectiveSliceFreshness,
   affectedValidationSlices,
+  directSourceIds,
+  sourceAffectedIds,
+  loadFeatureDossiers,
+  parseFeatureDossierText,
   parseJsonFrontMatterText,
   validateCurrentViews,
   validateFeatureDossiers,
@@ -18,6 +22,7 @@ import {
   validatePostmortems,
   validateProposalReferences,
   validateProposals,
+  validateRelativeLinks,
 } from "./check-architecture-docs.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -77,7 +82,7 @@ function dossier(overrides = {}) {
 }
 
 function digestFeatureFiles() {
-  const files = ["README.md", "incident-vault.md", "shortcut-binding.md"];
+  const files = ["README.md", "incident-vault.md", "shortcut-binding.md", "smart-dictation.md"];
   const hash = createHash("sha256");
   for (const file of files) hash.update(readFileSync(path.join(root, "docs/features", file)));
   return hash.digest("hex");
@@ -122,6 +127,29 @@ test("confirmed dossier requires a traceable confirmation source", () => {
     errors,
   );
   assert.ok(errors.some((error) => error.includes("confirmation")));
+});
+
+test("body-first dossiers preserve metadata and apply the existing validation rules", () => {
+  const value = metadata();
+  const body = dossier().body + "\n\n";
+  const footer = `<details id="dossier-metadata">\n<summary>Evidence</summary>\n\n\`\`\`json\n${JSON.stringify(value)}\n\`\`\`\n</details>\n`;
+  for (const newline of ["\n", "\r\n"]) {
+    const text = (body + footer).replaceAll("\n", newline);
+    const parsed = parseFeatureDossierText(text, "fixture");
+    assert.deepEqual(parsed.metadata, value);
+    assert.equal(parsed.body, body.replaceAll("\n", newline));
+    const errors = [];
+    validateFeatureDossiers([{ ...dossier(), ...parsed }], validator(), new Set(value.components), new Set(value.decisions), errors);
+    assert.deepEqual(errors, []);
+  }
+  const front = `---\n${JSON.stringify(value)}\n---\n${body}`;
+  assert.deepEqual(parseFeatureDossierText(front), parseJsonFrontMatterText(front));
+  assert.throws(() => parseFeatureDossierText(front + footer), /只能声明一次/);
+  assert.throws(() => parseFeatureDossierText(body + footer + footer), /唯一/);
+  assert.throws(() => parseFeatureDossierText(body + footer + "extra body"), /格式无效/);
+  assert.throws(() => parseFeatureDossierText(body + footer.replace("</details>", "")), /格式无效/);
+  assert.throws(() => parseFeatureDossierText(body + footer.replace(JSON.stringify(value), "{broken}")), /JSON 元数据无效/);
+  assert.throws(() => parseFeatureDossierText(body), /唯一/);
 });
 
 test("dossier authority must be explicit", () => {
@@ -295,6 +323,24 @@ test("component impact maps to validation slices", () => {
   assert.deepEqual(affected, [{ featureId: "FEAT-TEST", sliceId: "AC-TEST-01" }]);
 });
 
+test("polish settings have a focused reading route while dependent evidence stays in the audit", () => {
+  const map = JSON.parse(readFileSync(path.join(root, "docs/architecture/code-map.json"), "utf8"));
+  const dossiers = loadFeatureDossiers(path.join(root, "docs/features"));
+  for (const file of ["PolishLevelSetting.tsx", "polishFieldRenderer.ts", "polishTrackMath.ts", "PolishLevelSetting.test.tsx"]) {
+    const changed = new Set([`src/features/settings/${file}`]);
+    const direct = directSourceIds(map, changed);
+    assert.deepEqual([...direct], ["frontend.polish-setting"]);
+    const candidates = dossiers.filter((entry) => entry.metadata.components.some((id) => direct.has(id)));
+    assert.deepEqual(candidates.map((entry) => entry.metadata.featureId), ["FEAT-SMART-DICTATION"]);
+    assert.deepEqual(affectedValidationSlices(dossiers, direct), [{ featureId: "FEAT-SMART-DICTATION", sliceId: "AC-SD-14" }]);
+    const propagated = sourceAffectedIds(map, changed);
+    assert.ok(propagated.has("frontend.features"), "SettingsSidebar still consumes the polish control");
+    assert.ok(propagated.has("frontend.shell"));
+    assert.ok(affectedValidationSlices(dossiers, propagated).some((slice) => slice.featureId === "FEAT-SHORTCUT-BINDING"));
+  }
+  assert.deepEqual([...directSourceIds(map, new Set(["src/features/settings/SettingsSidebar.tsx"]))], ["frontend.features"]);
+});
+
 test("impact report does not rewrite dossiers and partial features remain non-blocking", () => {
   const before = digestFeatureFiles();
   const result = spawnSync(process.execPath, [
@@ -347,13 +393,25 @@ test("effective freshness detects source changes after otherwise current evidenc
   assert.equal(effectiveSliceFreshness(entry, entry.metadata.validationSlices[0], map), "potentially_stale");
 });
 
-test("user documentation describes Unicode SendInput as the default delivery path", () => {
-  const readme = readFileSync(path.join(root, "README.md"), "utf8");
-  const troubleshooting = readFileSync(path.join(root, "docs/troubleshooting.md"), "utf8");
-  assert.match(readme, /Unicode `SendInput`/);
-  assert.doesNotMatch(readme, /committed once through clipboard paste/i);
-  assert.match(troubleshooting, /Unicode `SendInput`/);
-  assert.match(troubleshooting, /compatibility/i);
+test("documentation links resolve to real headings and explicit anchors", () => {
+  const directory = mkdtempSync(path.join(root, ".architecture-link-test-"));
+  try {
+    const target = path.join(directory, "target.md");
+    const source = path.join(directory, "source.md");
+    writeFileSync(target, '# 版本控制授权边界\n\n## Repeat\n\n## Repeat\n\n<details id="dossier-metadata">\n</details>\n\n```markdown\n## Not a heading\n```\n');
+    writeFileSync(source, '# Local\n\n[local](#local)\n[Chinese](target.md#版本控制授权边界)\n[duplicate](target.md#repeat-1)\n[metadata](target.md#dossier-metadata)\n[remote](https://example.com/#uninspected)\n');
+    const errors = [];
+    validateRelativeLinks([source], errors);
+    assert.deepEqual(errors, []);
+    writeFileSync(source, '[removed](target.md#main-写入租约)\n[fenced](target.md#not-a-heading)\n[missing](missing.md)\n');
+    validateRelativeLinks([source], errors);
+    assert.equal(errors.length, 3);
+    assert.ok(errors.some((error) => error.includes("失效章节链接 target.md#main-写入租约")));
+    assert.ok(errors.some((error) => error.includes("失效章节链接 target.md#not-a-heading")));
+    assert.ok(errors.some((error) => error.includes("失效链接 missing.md")));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("implemented dossier rejects known architecture deviations", () => {

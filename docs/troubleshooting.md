@@ -86,9 +86,11 @@ Some combinations may already be owned by Windows or another app.
 
 ## Text Delivery or Clipboard Compatibility Issues
 
-By default, the app delivers final transcript text through Unicode `SendInput` and does not modify the clipboard. If the target application rejects Unicode input or Windows blocks the injection, the transcript remains pending instead of silently falling back to clipboard paste.
+The current Windows shortcut flow finishes recognition and optional polishing before requesting a single clipboard paste into the original target. Fast skips polishing and uses the same delivery path. This flow does not require per-application clipboard compatibility settings.
 
-Clipboard paste is used only for an executable whose compatibility mode was explicitly enabled. That mode snapshots the complete OLE clipboard object and checks the clipboard sequence before restoring it; if a safe snapshot or restore cannot be guaranteed, the operation fails visibly rather than overwriting newer clipboard data.
+An isolated paste helper captures clipboard data it can own and reconstruct, temporarily publishes the final text, and restores the snapshot only while the transaction still owns the clipboard. A concurrent user copy takes precedence. If capture fails safely before any write, single-line text can fall back to Unicode input through the helper; this fallback is unavailable when the helper itself cannot start. Multiline text does not simulate Enter.
+
+Failed delivery can retain text in Pending. If submission is uncertain, inspect the target before taking another action; the app must not automatically retry possibly submitted text. A `Submitted` log reports input-event submission, not proof that the target editor inserted the text. Browser focus and real clipboard interoperability still need target-environment validation; see the [smart dictation validation status](features/smart-dictation.md#验证状态) and [browser delivery issue](https://github.com/zhongwater123/Zephyr/issues/13).
 
 ## DeepSeek Hotword Agent Says It Is Not Enabled
 
