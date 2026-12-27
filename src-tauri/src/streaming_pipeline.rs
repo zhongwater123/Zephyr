@@ -4,7 +4,7 @@ use crate::preview::TranscriptPreviewState;
 use crate::provider::TranscriptEvent;
 use crate::state::VoiceState;
 use crate::voice_controller::presenter::VoicePresentationSink;
-use crate::voice_controller::{VoiceInternalEventSink, VoiceSessionObserver};
+use crate::voice_controller::VoiceSessionObserver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -68,16 +68,5 @@ pub fn spawn_transcript_event_relay(
             }
             presenter.progress(session_id, state, text, confirmed_chars);
         }
-    });
-}
-
-pub fn spawn_audio_overflow_watcher(
-    events: VoiceInternalEventSink,
-    monitor: Arc<crate::audio::AudioQueueMonitor>,
-    session_id: u64,
-) {
-    tauri::async_runtime::spawn(async move {
-        monitor.overflowed().await;
-        events.report_audio_overflow(session_id).await;
     });
 }

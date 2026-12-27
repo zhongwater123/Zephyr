@@ -27,7 +27,6 @@ pub(super) fn show(app: &AppHandle, payload: &PreInputPayload) -> tauri::Result<
         log::warn!("failed to show preinput overlay: {error}");
     }
     emit(app, PREINPUT_SHOW_EVENT, payload);
-    emit(app, PREINPUT_UPDATE_EVENT, payload);
     Ok(())
 }
 
@@ -67,8 +66,8 @@ fn ensure_preinput_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .build()
 }
 
-fn emit<T: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: &T) {
-    if let Err(error) = app.emit_to(PREINPUT_LABEL, event, payload.clone()) {
+fn emit(app: &AppHandle, event: &str, payload: &PreInputPayload) {
+    if let Err(error) = app.emit_to(PREINPUT_LABEL, event, payload) {
         log::warn!("failed to emit {event} to preinput overlay: {error}");
     }
 }

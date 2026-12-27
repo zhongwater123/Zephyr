@@ -30,26 +30,11 @@ impl VoiceSessionActor {
                 VoiceCommand::Shutdown { response } => {
                     let _ = response.send(());
                 }
-                VoiceCommand::Finish(_)
+                VoiceCommand::Finish { .. }
                 | VoiceCommand::Cancel { .. }
                 | VoiceCommand::SetShortcutHealth(_) => {}
             }
         }
-    }
-
-    pub(super) fn schedule_deadline(
-        &self,
-        session_id: u64,
-        cancellation: Arc<SessionCancellation>,
-    ) {
-        let events = self.events.clone();
-        tauri::async_runtime::spawn(async move {
-            if wait_for_recording_deadline(cancellation, Duration::from_secs(MAX_RECORDING_SECS))
-                .await
-            {
-                events.report_deadline(session_id).await;
-            }
-        });
     }
 
     pub(super) fn schedule_error_reset(&self, session_id: u64) {

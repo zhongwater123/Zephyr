@@ -87,6 +87,11 @@ fn main() {
         eprintln!("request read failed: {error}");
         std::process::exit(2);
     }
+    // The parent may close an unused, pre-started process before authorizing
+    // delivery. EOF with no request must not run any transaction or cleanup.
+    if input.is_empty() {
+        return;
+    }
     let request: HelperRequest = match serde_json::from_str(&input) {
         Ok(request) => request,
         Err(error) => {
@@ -120,7 +125,9 @@ fn main() {
         );
         std::process::exit(3);
     }
-    let _ = snapshot::cleanup_expired();
+    if request.operation != HelperOperation::SelfCheck {
+        let _ = snapshot::cleanup_expired();
+    }
     let result = match request.operation {
         HelperOperation::SelfCheck => emitter
             .self_check()
@@ -140,7 +147,11 @@ fn main() {
             } else {
                 submission_from_stage(emitter.last_stage)
             };
-            let restoration = if matches!(
+            let restoration = if emitter.last_stage == Some(HelperStage::PayloadWriteStarted)
+                && matches!(code.as_str(), "clipboard_changed" | "target_changed")
+            {
+                RestorationState::NotNeeded
+            } else if matches!(
                 emitter.last_stage,
                 Some(HelperStage::PayloadWriteStarted)
                     | Some(HelperStage::PayloadWritten)
@@ -223,32 +234,45 @@ fn deliver_clipboard(
 ) -> Result<DeliveryReceipt, (String, String)> {
     let owner = platform::ClipboardOwner::create()
         .map_err(|message| failure("clipboard_owner_failed", message))?;
-    let mut snapshot = platform::capture_clipboard(&owner, request.transaction_id)
+    let snapshot = platform::capture_clipboard(&owner, request.transaction_id)
         .map_err(|message| failure("clipboard_snapshot_unsupported", message))?;
-    snapshot.phase = Some(HelperStage::SnapshotComplete);
-    snapshot::write(&snapshot).map_err(|message| failure("snapshot_write_failed", message))?;
+    let mut journal = snapshot::Journal::create(snapshot)
+        .map_err(|message| failure("snapshot_write_failed", message))?;
     emitter
         .stage(HelperStage::SnapshotComplete)
         .map_err(|message| failure("event_write_failed", message))?;
 
-    snapshot.phase = Some(HelperStage::PayloadWriteStarted);
-    snapshot::write(&snapshot).map_err(|message| failure("snapshot_write_failed", message))?;
+    journal
+        .checkpoint(HelperStage::PayloadWriteStarted)
+        .map_err(|message| failure("snapshot_write_failed", message))?;
     emitter
         .stage(HelperStage::PayloadWriteStarted)
         .map_err(|message| failure("event_write_failed", message))?;
-    let (payload_sequence, payload_sha256) =
-        platform::write_payload(&owner, request.transaction_id, text)
-            .map_err(|message| failure("payload_write_failed", message))?;
-    snapshot.phase = Some(HelperStage::PayloadWritten);
-    snapshot.payload_sequence = Some(payload_sequence);
-    snapshot.payload_sha256 = Some(payload_sha256);
-    snapshot::write(&snapshot).map_err(|message| failure("snapshot_write_failed", message))?;
+    let publication = platform::write_payload(&owner, journal.capture(), target, text)
+        .map_err(|message| failure("payload_write_failed", message))?;
+    let (payload_sequence, payload_sha256) = match publication {
+        platform::Publication::Written(sequence, digest) => (sequence, digest),
+        platform::Publication::ClipboardChanged => {
+            journal.remove();
+            return Err(failure(
+                "clipboard_changed",
+                "clipboard changed before publication",
+            ));
+        }
+        platform::Publication::TargetChanged(message) => {
+            journal.remove();
+            return Err(failure("target_changed", message));
+        }
+    };
+    journal
+        .published(payload_sequence, payload_sha256)
+        .map_err(|message| failure("snapshot_write_failed", message))?;
     emitter
         .stage(HelperStage::PayloadWritten)
         .map_err(|message| failure("event_write_failed", message))?;
 
     if let Err(message) = platform::verify_target(target) {
-        let restoration = restore_if_current(&owner, &mut snapshot, emitter, false);
+        let restoration = restore_if_current(&owner, journal, emitter, false);
         return match restoration {
             Ok(_) => Err(failure("target_changed", message)),
             Err((_, restore_message)) => Err(failure(
@@ -265,8 +289,9 @@ fn deliver_clipboard(
         .map_err(|message| failure("event_write_failed", message))?;
     let submission = platform::send_ctrl_v(request.send_input_count);
     if submission == SubmissionState::Submitted {
-        snapshot.phase = Some(HelperStage::PasteSubmitted);
-        snapshot::write(&snapshot).map_err(|message| failure("snapshot_write_failed", message))?;
+        journal
+            .checkpoint(HelperStage::PasteSubmitted)
+            .map_err(|message| failure("snapshot_write_failed", message))?;
         emitter
             .stage(HelperStage::PasteSubmitted)
             .map_err(|message| failure("event_write_failed", message))?;
@@ -274,7 +299,7 @@ fn deliver_clipboard(
     thread::sleep(Duration::from_millis(500));
     let restoration = restore_if_current(
         &owner,
-        &mut snapshot,
+        journal,
         emitter,
         submission == SubmissionState::Submitted,
     )?;
@@ -297,9 +322,9 @@ fn recover(
     }
     let owner = platform::ClipboardOwner::create()
         .map_err(|message| failure("clipboard_owner_failed", message))?;
-    let mut snapshot = snapshot::read(request.transaction_id)
+    let journal = snapshot::Journal::open(request.transaction_id)
         .map_err(|message| failure("snapshot_read_failed", message))?;
-    let restoration = restore_if_current(&owner, &mut snapshot, emitter, true)?;
+    let restoration = restore_if_current(&owner, journal, emitter, true)?;
     Ok(DeliveryReceipt {
         transaction_id: request.transaction_id,
         submission: SubmissionState::NotSubmitted,
@@ -309,10 +334,11 @@ fn recover(
 
 fn restore_if_current(
     owner: &platform::ClipboardOwner,
-    snapshot: &mut snapshot::Snapshot,
+    mut journal: snapshot::Journal,
     emitter: &mut Emitter,
     emit_stage: bool,
 ) -> Result<RestorationState, (String, String)> {
+    let snapshot = journal.capture();
     let (sequence, digest) = match (snapshot.payload_sequence, snapshot.payload_sha256) {
         (Some(sequence), Some(digest)) => (sequence, digest),
         _ => {
@@ -322,15 +348,16 @@ fn restore_if_current(
             ))
         }
     };
-    snapshot.phase = Some(HelperStage::RestoreStarted);
-    snapshot::write(snapshot).map_err(|message| failure("snapshot_write_failed", message))?;
+    journal
+        .checkpoint(HelperStage::RestoreStarted)
+        .map_err(|message| failure("snapshot_write_failed", message))?;
     if emit_stage {
         emitter
             .stage(HelperStage::RestoreStarted)
             .map_err(|message| failure("event_write_failed", message))?;
     }
     let restoration =
-        match platform::restore_clipboard_if_current(owner, snapshot, sequence, &digest)
+        match platform::restore_clipboard_if_current(owner, journal.capture(), sequence, &digest)
             .map_err(|message| failure("clipboard_restore_failed", message))?
         {
             platform::RestoreOutcome::Restored => RestorationState::Restored,
@@ -338,7 +365,7 @@ fn restore_if_current(
                 RestorationState::SkippedConcurrentChange
             }
         };
-    snapshot::remove(snapshot.transaction_id);
+    journal.remove();
     Ok(restoration)
 }
 

@@ -2,6 +2,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 #[allow(dead_code)]
@@ -25,10 +26,10 @@ pub struct PromptRepository {
 #[allow(dead_code)]
 enum PromptSource {
     Directory(PathBuf),
-    Bundled,
+    Bundled(OnceLock<Result<Arc<PromptDocument>, PromptRepositoryError>>),
 }
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum PromptRepositoryError {
     #[error("failed to read prompt manifest: {0}")]
     #[allow(dead_code)]
@@ -84,37 +85,48 @@ impl PromptRepository {
         .map_err(|error| PromptRepositoryError::ManifestParse(error.to_string()))?;
         validate_manifest(&manifest)?;
         Ok(Self {
-            source: PromptSource::Bundled,
+            source: PromptSource::Bundled(OnceLock::new()),
             manifest,
         })
     }
 
-    pub fn load(&self) -> Result<PromptDocument, PromptRepositoryError> {
-        let bytes = match &self.source {
-            PromptSource::Directory(root) => fs::read(root.join(&self.manifest.prompt.file))
-                .map_err(|error| PromptRepositoryError::PromptRead(error.to_string()))?,
-            PromptSource::Bundled => {
-                include_bytes!("../../resources/prompts/smart_dictation/v2/smart_polish.md")
-                    .to_vec()
+    pub fn load(&self) -> Result<Arc<PromptDocument>, PromptRepositoryError> {
+        match &self.source {
+            PromptSource::Directory(root) => {
+                let bytes = fs::read(root.join(&self.manifest.prompt.file))
+                    .map_err(|error| PromptRepositoryError::PromptRead(error.to_string()))?;
+                self.verify(&bytes)
             }
-        };
-        let content = String::from_utf8(bytes).map_err(|_| PromptRepositoryError::InvalidUtf8)?;
-        let content = normalize_newlines(&content);
+            // A bundled prompt and its manifest are immutable for the life
+            // of this binary. Fast sessions never initialize this cache.
+            PromptSource::Bundled(cache) => cache
+                .get_or_init(|| {
+                    self.verify(include_bytes!(
+                        "../../resources/prompts/smart_dictation/v2/smart_polish.md"
+                    ))
+                })
+                .clone(),
+        }
+    }
+
+    fn verify(&self, bytes: &[u8]) -> Result<Arc<PromptDocument>, PromptRepositoryError> {
+        let content = std::str::from_utf8(bytes).map_err(|_| PromptRepositoryError::InvalidUtf8)?;
+        let content = normalize_newlines(content);
         if contains_include_directive(&content) {
             return Err(PromptRepositoryError::IncludeDirective);
         }
-        let actual = normalized_sha256(&content);
+        let actual = format!("{:x}", Sha256::digest(content.as_bytes()));
         if !actual.eq_ignore_ascii_case(&self.manifest.prompt.sha256) {
             return Err(PromptRepositoryError::HashMismatch {
                 expected: self.manifest.prompt.sha256.clone(),
                 actual,
             });
         }
-        Ok(PromptDocument {
+        Ok(Arc::new(PromptDocument {
             version: self.manifest.prompt.version.clone(),
             sha256: actual,
             content,
-        })
+        }))
     }
 }
 
@@ -152,6 +164,7 @@ fn normalize_newlines(value: &str) -> String {
     value.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+#[cfg(test)]
 fn normalized_sha256(value: &str) -> String {
     format!("{:x}", Sha256::digest(normalize_newlines(value).as_bytes()))
 }
@@ -211,6 +224,7 @@ mod tests {
 
         write_repository(directory.path(), "unified prompt\n");
         let repository = PromptRepository::open(directory.path()).unwrap();
+        assert!(repository.load().is_ok());
         fs::write(directory.path().join(PROMPT_FILE), "tampered").unwrap();
         assert!(matches!(
             repository.load(),
@@ -257,7 +271,9 @@ mod tests {
 
     #[test]
     fn bundled_repository_validates_and_loads() {
-        let document = PromptRepository::bundled().unwrap().load().unwrap();
+        let repository = PromptRepository::bundled().unwrap();
+        let document = repository.load().unwrap();
+        assert!(Arc::ptr_eq(&document, &repository.load().unwrap()));
         assert_eq!(document.version, "smart-polish-v2");
         assert!(!document.content.trim().is_empty());
     }

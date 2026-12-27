@@ -3,7 +3,7 @@ use crate::config::AppConfig;
 use crate::history::AppContext;
 use crate::preview::TranscriptPreviewState;
 use crate::provider::{
-    AsrSessionHints, AudioChunk, AudioStreamInfo, ProviderError, StreamingTranscriptionProvider,
+    AsrHintFuture, AudioChunk, AudioStreamInfo, ProviderError, StreamingTranscriptionProvider,
     TranscriptEvent,
 };
 use crate::target_port::CapturedTarget;
@@ -67,11 +67,13 @@ pub(super) struct PreparedSession {
     pub started_at: Instant,
     pub config: AppConfig,
     pub activation_intent: crate::text_processing::ActivationIntent,
-    pub asr_hints: Option<AsrSessionHints>,
+    pub asr_hints: Option<AsrHintFuture>,
 }
 
 pub(super) struct SessionResources {
     pub session_id: u64,
+    pub begin_submitted_at: Instant,
+    pub finish_submitted_at: Option<Instant>,
     pub attempt_id: String,
     pub provider_task: tauri::async_runtime::JoinHandle<()>,
     pub provider_result: oneshot::Receiver<Result<String, ProviderError>>,

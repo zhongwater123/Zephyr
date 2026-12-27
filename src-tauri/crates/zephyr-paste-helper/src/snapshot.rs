@@ -37,34 +37,140 @@ pub fn snapshot_path(transaction_id: Uuid) -> Result<PathBuf, String> {
     Ok(snapshot_directory()?.join(format!("{transaction_id}.ztxn")))
 }
 
-pub fn write(snapshot: &Snapshot) -> Result<(), String> {
-    write_to_path(snapshot, &snapshot_path(snapshot.transaction_id)?)
+// Keep small captures inline to avoid creating a second file for short text.
+// For large captures .ztxn remains a standalone capture. Later stages
+// replace only a small DPAPI-protected record bound to that exact capture.
+// A missing record leaves a new capture without a payload identity: recovery
+// will refuse to write. Older, self-contained .ztxn files remain readable.
+const STAGE_MAGIC: &[u8; 8] = b"ZCLIPSTG";
+const INLINE_LIMIT: usize = 4096;
+
+pub struct Journal {
+    path: PathBuf,
+    capture_digest: Option<[u8; 32]>,
+    snapshot: Snapshot,
 }
 
-fn write_to_path(snapshot: &Snapshot, final_path: &Path) -> Result<(), String> {
-    let clear = encode(snapshot)?;
-    let encrypted = protect(&clear)?;
+impl Journal {
+    pub fn create(snapshot: Snapshot) -> Result<Self, String> {
+        let path = snapshot_path(snapshot.transaction_id)?;
+        Self::create_at(snapshot, path)
+    }
+
+    fn create_at(mut snapshot: Snapshot, path: PathBuf) -> Result<Self, String> {
+        snapshot.phase = Some(HelperStage::SnapshotComplete);
+        snapshot.payload_sequence = None;
+        snapshot.payload_sha256 = None;
+        let clear = encode(&snapshot)?;
+        let capture_digest = (clear.len() > INLINE_LIMIT).then(|| encoded_digest(&clear));
+        write_encrypted(&clear, &path)?;
+        Ok(Self {
+            path,
+            capture_digest,
+            snapshot,
+        })
+    }
+
+    pub fn open(transaction_id: Uuid) -> Result<Self, String> {
+        Self::open_at(transaction_id, snapshot_path(transaction_id)?)
+    }
+
+    fn open_at(transaction_id: Uuid, path: PathBuf) -> Result<Self, String> {
+        let (mut snapshot, digest) = {
+            let encrypted = fs::read(&path).map_err(|error| error.to_string())?;
+            let clear = unprotect(&encrypted)?;
+            drop(encrypted);
+            (decode(&clear)?, encoded_digest(&clear))
+        };
+        if snapshot.transaction_id != transaction_id {
+            return Err("snapshot transaction mismatch".into());
+        }
+        let capture_digest = match fs::read(path.with_extension("zstage")) {
+            Ok(encrypted) => {
+                let record = unprotect(&encrypted)?;
+                let metadata = record
+                    .strip_prefix(STAGE_MAGIC)
+                    .and_then(|body| body.strip_prefix(&digest))
+                    .ok_or("stage does not belong to this capture")?;
+                let stage = decode(metadata)?;
+                if stage.transaction_id != transaction_id
+                    || stage.captured_sequence != snapshot.captured_sequence
+                    || !stage.formats.is_empty()
+                {
+                    return Err("snapshot stage mismatch".into());
+                }
+                snapshot.phase = stage.phase;
+                snapshot.payload_sequence = stage.payload_sequence;
+                snapshot.payload_sha256 = stage.payload_sha256;
+                Some(digest)
+            }
+            // Single-file legacy captures stay single-file during recovery.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        Ok(Self {
+            path,
+            capture_digest,
+            snapshot,
+        })
+    }
+
+    pub fn capture(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    pub fn published(&mut self, sequence: u32, sha256: [u8; 32]) -> Result<(), String> {
+        self.snapshot.payload_sequence = Some(sequence);
+        self.snapshot.payload_sha256 = Some(sha256);
+        self.checkpoint(HelperStage::PayloadWritten)
+    }
+
+    pub fn checkpoint(&mut self, phase: HelperStage) -> Result<(), String> {
+        let Some(digest) = self.capture_digest else {
+            self.snapshot.phase = Some(phase);
+            return write_encrypted(&encode(&self.snapshot)?, &self.path);
+        };
+        let metadata = Snapshot {
+            transaction_id: self.snapshot.transaction_id,
+            captured_sequence: self.snapshot.captured_sequence,
+            phase: Some(phase),
+            payload_sequence: self.snapshot.payload_sequence,
+            payload_sha256: self.snapshot.payload_sha256,
+            formats: Vec::new(),
+        };
+        let mut record = Vec::with_capacity(160);
+        record.extend_from_slice(STAGE_MAGIC);
+        record.extend_from_slice(&digest);
+        record.extend_from_slice(&encode(&metadata)?);
+        write_encrypted(&record, &self.path.with_extension("zstage"))?;
+        self.snapshot.phase = Some(phase);
+        Ok(())
+    }
+
+    pub fn remove(self) {
+        if self.capture_digest.is_some() {
+            let _ = fs::remove_file(self.path.with_extension("zstage"));
+        }
+        let _ = fs::remove_file(self.path);
+    }
+}
+
+// encode appends this digest and decode verifies it before returning.
+fn encoded_digest(bytes: &[u8]) -> [u8; 32] {
+    bytes[bytes.len() - 32..]
+        .try_into()
+        .expect("fixed digest size")
+}
+
+fn write_encrypted(clear: &[u8], final_path: &Path) -> Result<(), String> {
+    let encrypted = protect(clear)?;
     let temporary = final_path.with_extension("tmp");
     let mut file = File::create(&temporary).map_err(|error| error.to_string())?;
     file.write_all(&encrypted)
         .map_err(|error| error.to_string())?;
     file.sync_all().map_err(|error| error.to_string())?;
+    drop(file);
     atomic_replace(&temporary, final_path)
-}
-
-pub fn read(transaction_id: Uuid) -> Result<Snapshot, String> {
-    read_from_path(&snapshot_path(transaction_id)?)
-}
-
-fn read_from_path(path: &Path) -> Result<Snapshot, String> {
-    let encrypted = fs::read(path).map_err(|error| error.to_string())?;
-    decode(&unprotect(&encrypted)?)
-}
-
-pub fn remove(transaction_id: Uuid) {
-    if let Ok(path) = snapshot_path(transaction_id) {
-        let _ = fs::remove_file(path);
-    }
 }
 
 pub fn cleanup_expired() -> Result<(), String> {
@@ -96,22 +202,24 @@ pub fn self_check() -> Result<(), String> {
         payload_sha256: None,
         formats: Vec::new(),
     };
+    let journal = Journal::create(snapshot)?;
     let result = (|| {
-        write(&snapshot)?;
-        let restored = read(transaction_id)?;
-        if restored.transaction_id != transaction_id || !restored.formats.is_empty() {
+        let restored = Journal::open(transaction_id)?;
+        if restored.capture().phase != Some(HelperStage::SnapshotComplete)
+            || !restored.capture().formats.is_empty()
+        {
             return Err("snapshot self-check round trip mismatch".to_string());
         }
         Ok(())
     })();
-    remove(transaction_id);
+    journal.remove();
     result
 }
 
 fn is_transaction_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|value| value.to_str()),
-        Some("ztxn" | "tmp")
+        Some("ztxn" | "zstage" | "tmp")
     ) && path
         .file_stem()
         .and_then(|value| value.to_str())
@@ -152,7 +260,13 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
 }
 
 fn encode(snapshot: &Snapshot) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
+    // Include the digest up front so appending it never doubles a large buffer.
+    let mut capacity = 8 + 2 + 16 + 4 + 1 + 5 + 33 + 4 + 32;
+    for format in &snapshot.formats {
+        capacity +=
+            4 + 2 + format.registered_name.as_deref().unwrap_or("").len() + 8 + format.data.len();
+    }
+    let mut bytes = Vec::with_capacity(capacity);
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
     bytes.extend_from_slice(snapshot.transaction_id.as_bytes());
@@ -336,9 +450,35 @@ fn read_u64(cursor: &mut Cursor<&[u8]>) -> Result<u64, String> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+// Keep the DPAPI allocation alive for the file write or decode instead of
+// copying a second full-size buffer into a Vec.
 #[cfg(target_os = "windows")]
-fn protect(clear: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+struct DpapiBytes(windows::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB);
+
+#[cfg(target_os = "windows")]
+impl std::ops::Deref for DpapiBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        if self.0.cbData == 0 {
+            return &[];
+        }
+        // SAFETY: only successful DPAPI calls construct this owner. Their
+        // output is valid for cbData bytes and freed only on drop.
+        unsafe { std::slice::from_raw_parts(self.0.pbData, self.0.cbData as usize) }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DpapiBytes {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        unsafe { LocalFree(HLOCAL(self.0.pbData.cast())) };
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn protect(clear: &[u8]) -> Result<DpapiBytes, String> {
     use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(clear.len()).map_err(|_| "snapshot too large")?,
@@ -347,15 +487,11 @@ fn protect(clear: &[u8]) -> Result<Vec<u8>, String> {
     let mut output = CRYPT_INTEGER_BLOB::default();
     unsafe { CryptProtectData(&input, None, None, None, None, 0, &mut output) }
         .map_err(|error| error.to_string())?;
-    let encrypted =
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
-    unsafe { LocalFree(HLOCAL(output.pbData.cast())) };
-    Ok(encrypted)
+    Ok(DpapiBytes(output))
 }
 
 #[cfg(target_os = "windows")]
-fn unprotect(encrypted: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+fn unprotect(encrypted: &[u8]) -> Result<DpapiBytes, String> {
     use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(encrypted.len()).map_err(|_| "snapshot too large")?,
@@ -364,15 +500,61 @@ fn unprotect(encrypted: &[u8]) -> Result<Vec<u8>, String> {
     let mut output = CRYPT_INTEGER_BLOB::default();
     unsafe { CryptUnprotectData(&input, None, None, None, None, 0, &mut output) }
         .map_err(|error| error.to_string())?;
-    let clear =
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
-    unsafe { LocalFree(HLOCAL(output.pbData.cast())) };
-    Ok(clear)
+    Ok(DpapiBytes(output))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Uses generated bytes in new temporary files, never the system clipboard.
+    #[test]
+    #[ignore = "local Windows DPAPI and disk latency measurement"]
+    fn measure_snapshot_stages() {
+        use std::time::Instant;
+        for size in [512, 256 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024] {
+            let mut before_submit = Vec::new();
+            let mut total = Vec::new();
+            for _ in 0..11 {
+                let transaction_id = Uuid::new_v4();
+                let path = std::env::temp_dir().join(format!("gy-typing-{transaction_id}.ztxn"));
+                let snapshot = Snapshot {
+                    transaction_id,
+                    captured_sequence: 21,
+                    phase: Some(HelperStage::SnapshotComplete),
+                    payload_sequence: None,
+                    payload_sha256: None,
+                    formats: vec![ClipboardFormat {
+                        format_id: 0xc001,
+                        registered_name: Some("synthetic".into()),
+                        data: vec![7; size],
+                    }],
+                };
+                let start = Instant::now();
+                let mut journal = Journal::create_at(snapshot, path.clone()).unwrap();
+                journal
+                    .checkpoint(HelperStage::PayloadWriteStarted)
+                    .unwrap();
+                journal.published(22, [9; 32]).unwrap();
+                before_submit.push(start.elapsed().as_micros());
+                journal.checkpoint(HelperStage::PasteSubmitted).unwrap();
+                journal.checkpoint(HelperStage::RestoreStarted).unwrap();
+                total.push(start.elapsed().as_micros());
+                let restored = Journal::open_at(transaction_id, path.clone())
+                    .unwrap()
+                    .snapshot;
+                assert_eq!(restored.phase, journal.capture().phase);
+                assert_eq!(restored.formats[0].data, journal.capture().formats[0].data);
+                journal.remove();
+            }
+            before_submit.sort_unstable();
+            total.sort_unstable();
+            eprintln!(
+                "bytes={size} before_submit_us={} all_stages_us={}",
+                before_submit[5], total[5]
+            );
+        }
+    }
 
     #[test]
     fn snapshot_binary_round_trips_and_detects_tampering() {
@@ -399,29 +581,133 @@ mod tests {
 
     #[test]
     fn encrypted_snapshot_can_be_atomically_replaced_across_stages() {
+        let (snapshot, path) = fixture();
+        let transaction_id = snapshot.transaction_id;
+        let mut journal = Journal::create_at(snapshot, path.clone()).unwrap();
+        let capture_bytes = fs::read(&path).unwrap();
+        let stage_path = path.with_extension("zstage");
+        let reopen = || {
+            Journal::open_at(transaction_id, path.clone())
+                .unwrap()
+                .snapshot
+        };
+        assert_eq!(reopen().phase, Some(HelperStage::SnapshotComplete));
+        journal
+            .checkpoint(HelperStage::PayloadWriteStarted)
+            .unwrap();
+        assert_eq!(reopen().payload_sequence, None);
+        journal.published(22, [9; 32]).unwrap();
+        for phase in [
+            HelperStage::PayloadWritten,
+            HelperStage::PasteSubmitted,
+            HelperStage::RestoreStarted,
+        ] {
+            if phase != HelperStage::PayloadWritten {
+                journal.checkpoint(phase).unwrap();
+            }
+            let restored = reopen();
+            assert_eq!(restored.phase, Some(phase));
+            assert_eq!(restored.payload_sequence, Some(22));
+            assert_eq!(restored.payload_sha256, Some([9; 32]));
+            assert_eq!(restored.formats[0].data, journal.capture().formats[0].data);
+            assert_eq!(fs::read(&path).unwrap(), capture_bytes);
+        }
+        assert!(stage_path.exists());
+        journal.remove();
+        assert!(!stage_path.exists());
+        assert!(!path.exists());
+    }
+
+    fn fixture() -> (Snapshot, PathBuf) {
         let transaction_id = Uuid::new_v4();
         let path = std::env::temp_dir().join(format!("gy-typing-{transaction_id}.ztxn"));
-        let mut snapshot = Snapshot {
+        let snapshot = Snapshot {
             transaction_id,
-            captured_sequence: 21,
-            phase: Some(HelperStage::SnapshotComplete),
+            captured_sequence: 123,
+            phase: None,
             payload_sequence: None,
             payload_sha256: None,
             formats: vec![ClipboardFormat {
-                format_id: 13,
-                registered_name: None,
-                data: vec![65, 0, 0, 0],
+                format_id: 0xc001,
+                registered_name: Some("fixture".into()),
+                data: vec![5; 8192],
             }],
         };
-        write_to_path(&snapshot, &path).unwrap();
+        (snapshot, path)
+    }
+
+    #[test]
+    fn small_captures_keep_the_single_file_round_trip() {
+        let (mut snapshot, path) = fixture();
+        snapshot.formats[0].data.truncate(512);
+        let id = snapshot.transaction_id;
+        let mut journal = Journal::create_at(snapshot, path.clone()).unwrap();
+        journal
+            .checkpoint(HelperStage::PayloadWriteStarted)
+            .unwrap();
+        journal.published(22, [9; 32]).unwrap();
+        assert!(!path.with_extension("zstage").exists());
+        let recovered = Journal::open_at(id, path).unwrap();
+        assert_eq!(recovered.capture().payload_sequence, Some(22));
+        assert_eq!(recovered.capture().payload_sha256, Some([9; 32]));
+        assert_eq!(recovered.capture().formats[0].data, vec![5; 512]);
+        journal.remove();
+    }
+
+    #[test]
+    fn damaged_or_missing_stage_cannot_authorize_restoration() {
+        let (snapshot, path) = fixture();
+        let id = snapshot.transaction_id;
+        let mut journal = Journal::create_at(snapshot, path.clone()).unwrap();
+        journal.published(456, [7; 32]).unwrap();
+        let stage_path = path.with_extension("zstage");
+        assert!(fs::metadata(&stage_path).unwrap().len() < 4096);
+        assert!(Journal::open_at(Uuid::new_v4(), path.clone()).is_err());
+        fs::write(&stage_path, b"truncated").unwrap();
+        assert!(Journal::open_at(id, path.clone()).is_err());
+        fs::remove_file(stage_path).unwrap();
+        let recovered = Journal::open_at(id, path).unwrap();
+        assert_eq!(recovered.capture().payload_sequence, None);
+        assert_eq!(recovered.capture().payload_sha256, None);
+        journal.remove();
+    }
+
+    #[test]
+    fn stage_rejects_even_a_same_id_capture_with_different_bytes() {
+        let (mut snapshot, path) = fixture();
+        let id = snapshot.transaction_id;
+        let mut journal = Journal::create_at(snapshot.clone(), path.clone()).unwrap();
+        journal.published(456, [7; 32]).unwrap();
+        snapshot.formats[0].data[0] ^= 1;
+        snapshot.phase = Some(HelperStage::SnapshotComplete);
+        write_encrypted(&encode(&snapshot).unwrap(), &path).unwrap();
+        assert!(Journal::open_at(id, path).is_err());
+        journal.remove();
+    }
+
+    #[test]
+    fn standalone_legacy_snapshot_retains_its_payload_identity() {
+        let (mut snapshot, path) = fixture();
         snapshot.phase = Some(HelperStage::PayloadWritten);
-        snapshot.payload_sequence = Some(22);
-        snapshot.payload_sha256 = Some([9; 32]);
-        write_to_path(&snapshot, &path).unwrap();
-        let restored = read_from_path(&path).unwrap();
-        assert_eq!(restored.phase, Some(HelperStage::PayloadWritten));
-        assert_eq!(restored.payload_sequence, Some(22));
-        std::fs::remove_file(&path).unwrap();
-        assert!(!path.exists());
+        snapshot.payload_sequence = Some(456);
+        snapshot.payload_sha256 = Some([7; 32]);
+        write_encrypted(&encode(&snapshot).unwrap(), &path).unwrap();
+        let mut journal = Journal::open_at(snapshot.transaction_id, path.clone()).unwrap();
+        assert_eq!(journal.capture().payload_sequence, Some(456));
+        journal.checkpoint(HelperStage::RestoreStarted).unwrap();
+        let reopened = Journal::open_at(snapshot.transaction_id, path).unwrap();
+        assert_eq!(reopened.capture().phase, Some(HelperStage::RestoreStarted));
+        assert_eq!(reopened.capture().payload_sha256, Some([7; 32]));
+        journal.remove();
+    }
+
+    #[test]
+    fn stage_cleanup_only_recognizes_transaction_filenames() {
+        let name = format!("{}.zstage", Uuid::new_v4());
+        assert!(is_transaction_file(Path::new(&name)));
+        assert!(!is_transaction_file(Path::new("other.zstage")));
+        assert!(!is_transaction_file(
+            &Path::new(&name).with_extension("txt")
+        ));
     }
 }

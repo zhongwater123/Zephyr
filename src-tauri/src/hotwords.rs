@@ -1,9 +1,9 @@
 use crate::config::{self, AppConfig};
 use crate::history::{self, AppContext};
-use crate::provider::AsrSessionHints;
+use crate::provider::{AsrHintFuture, AsrSessionHints};
 use chrono::Local;
 use reqwest::StatusCode;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -223,18 +223,81 @@ pub fn delete_app_context(app_name: &str) -> Result<(), HotwordError> {
     save_stored_state(&connection, &state)
 }
 
-pub fn compose_asr_hints(
-    config: &AppConfig,
-    app_context: &AppContext,
-) -> Result<Option<AsrSessionHints>, HotwordError> {
+pub fn session_hints(config: &AppConfig, app_context: &AppContext) -> Option<AsrHintFuture> {
     if !config.hotwords_enabled {
-        return Ok(None);
+        return None;
     }
 
-    let connection = open_database(
-        &history::history_path().map_err(|error| HotwordError::Open(error.to_string()))?,
-    )?;
-    let state = load_stored_state(&connection)?;
+    let context = AppContext {
+        app_name: app_context.app_name.clone(),
+        app_title: None,
+    };
+    Some(Box::pin(async move {
+        // SQLite calls cannot be interrupted by dropping the provider future.
+        // Keep the permit in the blocking job so rapid cancels cannot pile up reads.
+        static READER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let permit = READER.acquire().await.ok()?;
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let path =
+                history::history_path().map_err(|error| HotwordError::Open(error.to_string()))?;
+            compose_asr_hints_at(&path, &context)
+        })
+        .await
+        {
+            Ok(Ok(hints)) => hints,
+            Ok(Err(error)) => {
+                log::warn!("failed to compose ASR hotword hints: {error}");
+                None
+            }
+            Err(error) => {
+                log::warn!("ASR hotword worker failed: {error}");
+                None
+            }
+        }
+    }))
+}
+
+fn compose_asr_hints_at(
+    path: &Path,
+    app_context: &AppContext,
+) -> Result<Option<AsrSessionHints>, HotwordError> {
+    // Capture waits for this read. Leave schema initialization and the seed
+    // INSERT to the normal writer to avoid competing for the WAL write lock.
+    if !path
+        .try_exists()
+        .map_err(|error| HotwordError::Open(error.to_string()))?
+    {
+        return Ok(None);
+    }
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| HotwordError::Open(error.to_string()))?;
+    connection
+        .busy_timeout(DATABASE_BUSY_TIMEOUT)
+        .map_err(|error| HotwordError::Database(error.to_string()))?;
+    let has_table: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hotword_state')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| HotwordError::Database(error.to_string()))?;
+    if !has_table {
+        return Ok(None);
+    }
+    let Some(state) = query_stored_state(&connection)
+        .optional()
+        .map_err(|error| HotwordError::Database(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    Ok(asr_hints_from_state(state, app_context))
+}
+
+fn asr_hints_from_state(
+    state: StoredHotwordState,
+    app_context: &AppContext,
+) -> Option<AsrSessionHints> {
     let mut hotwords = state.manual_hotwords;
     hotwords.extend(state.agent_hotwords);
     hotwords = sanitize_words(hotwords, true);
@@ -246,41 +309,44 @@ pub fn compose_asr_hints(
         .and_then(|app_name| {
             state
                 .app_contexts
-                .iter()
+                .into_iter()
                 .find(|item| item.app_name.eq_ignore_ascii_case(app_name))
-                .map(|item| item.context.clone())
+                .map(|item| item.context)
         })
         .filter(|text| !text.trim().is_empty());
     let profile_context =
-        (!state.profile_context.trim().is_empty()).then(|| state.profile_context.clone());
+        (!state.profile_context.trim().is_empty()).then_some(state.profile_context);
 
     if hotwords.is_empty() && app_context_text.is_none() && profile_context.is_none() {
-        return Ok(None);
+        return None;
     }
 
-    Ok(Some(AsrSessionHints {
+    Some(AsrSessionHints {
         hotwords,
         profile_context,
         app_context: app_context_text,
-    }))
+    })
 }
 
-pub fn should_auto_organize(config: &AppConfig) -> bool {
-    if !config.hotword_agent_enabled {
-        return false;
-    }
-    (|| {
-        let connection = open_database(
-            &history::history_path().map_err(|error| HotwordError::Open(error.to_string()))?,
-        )?;
-        let mut state = load_stored_state(&connection)?;
-        if advance_cursor_over_ineligible_prefix(&connection, &mut state)? {
-            save_stored_state(&connection, &state)?;
-        }
-        pending_count(&connection, state.last_processed_rowid)
-    })()
-    .map(|count| count >= HOTWORD_BATCH_SIZE)
-    .unwrap_or(false)
+pub fn auto_batch_ready() -> Result<bool, HotwordError> {
+    let path = history::history_path().map_err(|error| HotwordError::Open(error.to_string()))?;
+    let connection = open_database(&path)?;
+    auto_batch_ready_at(&connection)
+}
+
+fn auto_batch_ready_at(connection: &Connection) -> Result<bool, HotwordError> {
+    let cursor = advance_cursor_over_ineligible_prefix(connection)?;
+    // Stop at the twentieth eligible item. The UI still gets an exact count.
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM history_items
+                WHERE rowid > ?1 AND learning_eligible = 1 LIMIT 1 OFFSET ?2
+             )",
+            params![cursor, HOTWORD_BATCH_SIZE - 1],
+            |row| row.get(0),
+        )
+        .map_err(|error| HotwordError::Database(error.to_string()))
 }
 
 pub async fn test_agent_connection(
@@ -367,20 +433,15 @@ pub async fn organize_hotwords(
         let connection = open_database(
             &history::history_path().map_err(|error| HotwordError::Open(error.to_string()))?,
         )?;
-        let mut state = load_stored_state(&connection)?;
-        if advance_cursor_over_ineligible_prefix(&connection, &mut state)? {
-            save_stored_state(&connection, &state)?;
-        }
-        let pending_count = pending_count(&connection, state.last_processed_rowid)?;
-        if !force && pending_count < HOTWORD_BATCH_SIZE {
+        advance_cursor_over_ineligible_prefix(&connection)?;
+        let state = load_stored_state(&connection)?;
+        // Manual organization uses all eligible rows. Auto organization only
+        // needs one complete batch even when a large backlog exists.
+        let limit = if force { -1 } else { HOTWORD_BATCH_SIZE };
+        let items = pending_history_items(&connection, state.last_processed_rowid, limit)?;
+        if !force && items.len() < HOTWORD_BATCH_SIZE as usize {
             return state_from_connection(&config, &connection, true);
         }
-        let limit = if force {
-            pending_count.max(1)
-        } else {
-            HOTWORD_BATCH_SIZE
-        };
-        let items = pending_history_items(&connection, state.last_processed_rowid, limit)?;
         (state, items)
     };
 
@@ -418,21 +479,15 @@ impl Drop for OrganizeGuard {
 }
 
 fn open_database(path: &Path) -> Result<Connection, HotwordError> {
-    let connection =
-        Connection::open(path).map_err(|error| HotwordError::Open(error.to_string()))?;
-    connection
-        .busy_timeout(DATABASE_BUSY_TIMEOUT)
-        .map_err(|error| HotwordError::Database(error.to_string()))?;
-    connection
-        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
-        .map_err(|error| HotwordError::Database(error.to_string()))?;
+    let connection = history::open_database(path).map_err(|error| match error {
+        history::HistoryError::Open(message) => HotwordError::Open(message),
+        other => HotwordError::Database(other.to_string()),
+    })?;
     initialize_database(&connection)?;
     Ok(connection)
 }
 
 fn initialize_database(connection: &Connection) -> Result<(), HotwordError> {
-    history::initialize_database(connection)
-        .map_err(|error| HotwordError::Database(error.to_string()))?;
     connection
         .execute(
             "CREATE TABLE IF NOT EXISTS hotword_state (
@@ -448,14 +503,26 @@ fn initialize_database(connection: &Connection) -> Result<(), HotwordError> {
             [],
         )
         .map_err(|error| HotwordError::Database(error.to_string()))?;
-    connection
-        .execute(
-            "INSERT OR IGNORE INTO hotword_state
-             (id, manual_hotwords_json, agent_hotwords_json, profile_context, app_contexts_json, last_processed_rowid)
-             VALUES (1, '[]', '[]', '', '[]', 0)",
+    // Even a no-op INSERT OR IGNORE requests a writer lock in SQLite.
+    // Only seed on first use, retaining OR IGNORE for concurrent setup.
+    let seeded: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM hotword_state WHERE id = 1)",
             [],
+            |row| row.get(0),
         )
         .map_err(|error| HotwordError::Database(error.to_string()))?;
+    if !seeded {
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO hotword_state
+                 (id, manual_hotwords_json, agent_hotwords_json, profile_context,
+                  app_contexts_json, last_processed_rowid)
+                 VALUES (1, '[]', '[]', '', '[]', 0)",
+                [],
+            )
+            .map_err(|error| HotwordError::Database(error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -487,28 +554,30 @@ fn state_from_connection(
 }
 
 fn load_stored_state(connection: &Connection) -> Result<StoredHotwordState, HotwordError> {
-    connection
-        .query_row(
-            "SELECT manual_hotwords_json, agent_hotwords_json, profile_context,
-                    app_contexts_json, last_processed_rowid, updated_at, last_error
-             FROM hotword_state WHERE id = 1",
-            [],
-            |row| {
-                let manual_json: String = row.get(0)?;
-                let agent_json: String = row.get(1)?;
-                let app_contexts_json: String = row.get(3)?;
-                Ok(StoredHotwordState {
-                    manual_hotwords: parse_json_or_default(&manual_json),
-                    agent_hotwords: parse_json_or_default(&agent_json),
-                    profile_context: row.get(2)?,
-                    app_contexts: parse_json_or_default(&app_contexts_json),
-                    last_processed_rowid: row.get(4)?,
-                    updated_at: row.get(5)?,
-                    last_error: row.get(6)?,
-                })
-            },
-        )
-        .map_err(|error| HotwordError::Database(error.to_string()))
+    query_stored_state(connection).map_err(|error| HotwordError::Database(error.to_string()))
+}
+
+fn query_stored_state(connection: &Connection) -> rusqlite::Result<StoredHotwordState> {
+    connection.query_row(
+        "SELECT manual_hotwords_json, agent_hotwords_json, profile_context,
+                app_contexts_json, last_processed_rowid, updated_at, last_error
+         FROM hotword_state WHERE id = 1",
+        [],
+        |row| {
+            let manual_json: String = row.get(0)?;
+            let agent_json: String = row.get(1)?;
+            let app_contexts_json: String = row.get(3)?;
+            Ok(StoredHotwordState {
+                manual_hotwords: parse_json_or_default(&manual_json),
+                agent_hotwords: parse_json_or_default(&agent_json),
+                profile_context: row.get(2)?,
+                app_contexts: parse_json_or_default(&app_contexts_json),
+                last_processed_rowid: row.get(4)?,
+                updated_at: row.get(5)?,
+                last_error: row.get(6)?,
+            })
+        },
+    )
 }
 
 fn save_stored_state(
@@ -566,44 +635,59 @@ fn set_last_error(connection: &Connection, message: &str) -> Result<(), HotwordE
     Ok(())
 }
 
-fn advance_cursor_over_ineligible_prefix(
-    connection: &Connection,
-    state: &mut StoredHotwordState,
-) -> Result<bool, HotwordError> {
-    let next_eligible: Option<i64> = connection
+fn advance_cursor_over_ineligible_prefix(connection: &Connection) -> Result<i64, HotwordError> {
+    // Read the cursor and eligible rows in one snapshot. Write only the cursor
+    // so a concurrent manual edit cannot be overwritten by an old JSON blob.
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| HotwordError::Database(error.to_string()))?;
+    let cursor: i64 = transaction
+        .query_row(
+            "SELECT last_processed_rowid FROM hotword_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| HotwordError::Database(error.to_string()))?;
+    let next_eligible: Option<i64> = transaction
         .query_row(
             "SELECT MIN(rowid) FROM history_items
              WHERE rowid > ?1 AND learning_eligible = 1",
-            params![state.last_processed_rowid],
+            params![cursor],
             |row| row.get(0),
         )
         .map_err(|error| HotwordError::Database(error.to_string()))?;
     let next_cursor: Option<i64> = match next_eligible {
-        Some(next_eligible) => connection
+        Some(next_eligible) => transaction
             .query_row(
                 "SELECT MAX(rowid) FROM history_items
                  WHERE rowid > ?1 AND rowid < ?2",
-                params![state.last_processed_rowid, next_eligible],
+                params![cursor, next_eligible],
                 |row| row.get(0),
             )
             .map_err(|error| HotwordError::Database(error.to_string()))?,
-        None => connection
+        None => transaction
             .query_row(
                 "SELECT MAX(rowid) FROM history_items WHERE rowid > ?1",
-                params![state.last_processed_rowid],
+                params![cursor],
                 |row| row.get(0),
             )
             .map_err(|error| HotwordError::Database(error.to_string()))?,
     };
     let Some(next_cursor) = next_cursor else {
-        return Ok(false);
+        return Ok(cursor);
     };
-    if next_cursor <= state.last_processed_rowid {
-        return Ok(false);
-    }
-    state.last_processed_rowid = next_cursor;
-    Ok(true)
+    transaction
+        .execute(
+            "UPDATE hotword_state SET last_processed_rowid = ?1 WHERE id = 1",
+            [next_cursor],
+        )
+        .map_err(|error| HotwordError::Database(error.to_string()))?;
+    transaction
+        .commit()
+        .map_err(|error| HotwordError::Database(error.to_string()))?;
+    Ok(next_cursor)
 }
+
 fn pending_count(connection: &Connection, last_processed_rowid: i64) -> Result<i64, HotwordError> {
     connection
         .query_row(
@@ -894,6 +978,116 @@ mod tests {
     }
 
     #[test]
+    fn hint_reads_do_not_create_a_database_table_or_seed_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let context = AppContext::default();
+        assert_eq!(compose_asr_hints_at(&path, &context).unwrap(), None);
+        assert!(!path.exists());
+
+        let db = Connection::open(&path).unwrap();
+        history::initialize_database(&db).unwrap();
+        let schema_version = || {
+            db.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = schema_version();
+        assert_eq!(compose_asr_hints_at(&path, &context).unwrap(), None);
+        assert_eq!(schema_version(), before);
+
+        initialize_database(&db).unwrap();
+        db.execute("DELETE FROM hotword_state", []).unwrap();
+        assert_eq!(compose_asr_hints_at(&path, &context).unwrap(), None);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM hotword_state", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn hint_reads_use_committed_words_while_a_wal_writer_is_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let mut db = open_database(&path).unwrap();
+        let context = AppContext {
+            app_name: Some("Notepad.EXE".into()),
+            ..AppContext::default()
+        };
+        let mut state = load_stored_state(&db).unwrap();
+        state.manual_hotwords = vec![" Zephyr ".into()];
+        state.agent_hotwords = vec!["Zephyr".into(), "语音".into()];
+        state.profile_context = "写作".into();
+        state.app_contexts.push(AppHotwordContext {
+            app_name: "notepad.exe".into(),
+            context: "草稿".into(),
+        });
+        save_stored_state(&db, &state).unwrap();
+
+        let transaction = db.transaction().unwrap();
+        update_manual_hotwords(&transaction, vec!["新词".into()]).unwrap();
+        let hints = compose_asr_hints_at(&path, &context).unwrap().unwrap();
+        assert_eq!(hints.hotwords, ["Zephyr", "语音"]);
+        assert_eq!(hints.app_context.as_deref(), Some("草稿"));
+        assert_eq!(hints.profile_context.as_deref(), Some("写作"));
+        transaction.commit().unwrap();
+        drop(db);
+        let hints = compose_asr_hints_at(&path, &context).unwrap().unwrap();
+        assert_eq!(hints.hotwords, ["新词", "Zephyr", "语音"]);
+    }
+
+    #[test]
+    #[ignore = "local SQLite timing comparison, run with --ignored --nocapture"]
+    fn measure_hint_read_latency() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let context = AppContext::default();
+        let db = open_database(&path).unwrap();
+        update_manual_hotwords(&db, vec!["Zephyr".into()]).unwrap();
+        drop(db);
+
+        let initialize_and_read = || {
+            let db = open_database(&path)?;
+            Ok::<_, HotwordError>(asr_hints_from_state(load_stored_state(&db)?, &context))
+        };
+        let read_only = || compose_asr_hints_at(&path, &context);
+        let mut timings = [Vec::new(), Vec::new()];
+        for i in 0..100 {
+            for index in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                let hints = if index == 0 {
+                    initialize_and_read()
+                } else {
+                    read_only()
+                }
+                .unwrap()
+                .unwrap();
+                timings[index].push(start.elapsed());
+                assert_eq!(hints.hotwords, ["Zephyr"]);
+            }
+        }
+        for (label, mut times) in ["initialize", "read-only"].into_iter().zip(timings) {
+            times.sort_unstable();
+            eprintln!("{label} p50={:?} p95={:?}", times[49], times[94]);
+        }
+
+        let db = open_database(&path).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let start = Instant::now();
+        let result = initialize_and_read();
+        eprintln!(
+            "writer active, initialize {:?}, error={:?}",
+            start.elapsed(),
+            result.err()
+        );
+        let start = Instant::now();
+        assert!(read_only().unwrap().is_some());
+        eprintln!("writer active, read-only {:?}", start.elapsed());
+    }
+
+    #[test]
     fn manual_hotwords_are_sanitized_and_deduplicated() {
         let words = sanitize_words(
             vec![
@@ -1048,6 +1242,66 @@ mod learning_fence_tests {
     use super::*;
 
     #[test]
+    fn automatic_check_reads_a_committed_batch_while_another_writer_is_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let db = open_database(&path).unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<20)
+             INSERT INTO history_items(id,text,created_at,char_count) SELECT n,'x','now',1 FROM seq;
+             BEGIN IMMEDIATE;
+             DELETE FROM history_items;",
+        )
+        .unwrap();
+        let reader = open_database(&path).unwrap();
+        assert!(auto_batch_ready_at(&reader).unwrap());
+        db.execute_batch("COMMIT").unwrap();
+        assert!(!auto_batch_ready_at(&reader).unwrap());
+    }
+
+    #[test]
+    fn automatic_batch_waits_for_twenty_eligible_rows_and_preserves_manual_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = open_database(&dir.path().join("history.db")).unwrap();
+        connection
+            .execute_batch(
+                "UPDATE hotword_state SET manual_hotwords_json = '[  \"kept\"  ]' WHERE id = 1;
+             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<39)
+             INSERT INTO history_items (id, text, created_at, char_count, learning_eligible)
+             SELECT n, 'x', 'now', 1, n % 2 = 0 FROM seq;",
+            )
+            .unwrap();
+        assert!(!auto_batch_ready_at(&connection).unwrap());
+        let manual: String = connection
+            .query_row(
+                "SELECT manual_hotwords_json FROM hotword_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manual, r#"[  "kept"  ]"#);
+        assert_eq!(
+            load_stored_state(&connection).unwrap().last_processed_rowid,
+            1
+        );
+        connection.execute_batch(
+            "INSERT INTO history_items(id,text,created_at,char_count) VALUES ('40','x','now',1)"
+        ).unwrap();
+        assert!(auto_batch_ready_at(&connection).unwrap());
+        connection.execute_batch(
+            "INSERT INTO history_items(id,text,created_at,char_count) VALUES ('41','x','now',1)"
+        ).unwrap();
+        assert!(auto_batch_ready_at(&connection).unwrap());
+        assert_eq!(pending_count(&connection, 1).unwrap(), 21);
+        assert_eq!(
+            pending_history_items(&connection, 1, HOTWORD_BATCH_SIZE)
+                .unwrap()
+                .len(),
+            20
+        );
+    }
+
+    #[test]
     fn processed_rows_are_excluded_and_cursor_crosses_them() {
         let dir = tempfile::tempdir().unwrap();
         let connection = open_database(&dir.path().join("history.db")).unwrap();
@@ -1061,8 +1315,8 @@ mod learning_fence_tests {
             )
             .unwrap();
 
-        let mut state = load_stored_state(&connection).unwrap();
-        assert!(advance_cursor_over_ineligible_prefix(&connection, &mut state).unwrap());
+        assert!(!auto_batch_ready_at(&connection).unwrap());
+        let state = load_stored_state(&connection).unwrap();
         assert_eq!(state.last_processed_rowid, 1);
         assert_eq!(
             pending_count(&connection, state.last_processed_rowid).unwrap(),
@@ -1086,8 +1340,8 @@ mod learning_fence_tests {
             )
             .unwrap();
 
-        let mut state = load_stored_state(&connection).unwrap();
-        assert!(advance_cursor_over_ineligible_prefix(&connection, &mut state).unwrap());
+        assert!(!auto_batch_ready_at(&connection).unwrap());
+        let state = load_stored_state(&connection).unwrap();
         assert_eq!(state.last_processed_rowid, 1);
         assert_eq!(
             pending_count(&connection, state.last_processed_rowid).unwrap(),

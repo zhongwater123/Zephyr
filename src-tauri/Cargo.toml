@@ -9,6 +9,10 @@ edition = "2021"
 members = ["crates/paste-protocol", "crates/zephyr-paste-helper"]
 resolver = "2"
 
+# Optimize across the desktop crate without serializing dependency or helper builds.
+[profile.release.package.gy-typing]
+codegen-units = 1
+
 [lib]
 name = "gy_typing_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -17,7 +21,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-arboard = "3.6"
+arboard = { version = "3.6", default-features = false }
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1.12"

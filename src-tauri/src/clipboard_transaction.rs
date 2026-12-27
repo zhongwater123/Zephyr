@@ -1,5 +1,5 @@
 use crate::inject::{
-    DeliveryExecutor, DeliveryMode, DeliveryReceipt, DeliveryRequest, InjectError,
+    DeliveryExecutor, DeliveryMode, DeliveryOutcome, DeliveryReceipt, DeliveryRequest, InjectError,
     RestorationState, SubmissionState,
 };
 #[cfg(target_os = "windows")]
@@ -9,13 +9,50 @@ use paste_protocol::{
     HelperEvent, HelperEventKind, HelperOperation, HelperRequest, HelperStage, TargetIdentity,
     PROTOCOL_VERSION,
 };
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
-use tauri_plugin_shell::{process::CommandEvent, ShellExt};
-use tokio::sync::Mutex;
+use tauri_plugin_shell::{
+    process::{CommandChild, CommandEvent},
+    ShellExt,
+};
+use tokio::sync::{oneshot, Mutex};
 
 const HELPER_NAME: &str = "zephyr-paste-helper";
 const HELPER_BUDGET: Duration = Duration::from_secs(3);
+type HelperProcess = (tauri::async_runtime::Receiver<CommandEvent>, CommandChild);
+
+// The process waits on an empty stdin. Only the session that owns this
+// one-shot claim can use it. Dropping either end closes stdin without a
+// request, including when the session is cancelled during process creation.
+struct Standby<T>(oneshot::Sender<oneshot::Sender<T>>);
+
+impl<T: Send + 'static> Standby<T> {
+    fn start(launch: impl std::future::Future<Output = T> + Send + 'static, ttl: Duration) -> Self {
+        let (claim, mut requested) = oneshot::channel::<oneshot::Sender<T>>();
+        tokio::spawn(async move {
+            match requested.try_recv() {
+                Ok(reply) => {
+                    let _ = reply.send(launch.await);
+                    return;
+                }
+                Err(oneshot::error::TryRecvError::Closed) => return,
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            let process = launch.await;
+            if let Ok(Ok(reply)) = tokio::time::timeout(ttl, requested).await {
+                let _ = reply.send(process);
+            }
+        });
+        Self(claim)
+    }
+
+    async fn claim(self) -> Option<T> {
+        let (reply, result) = oneshot::channel();
+        self.0.send(reply).ok()?;
+        result.await.ok()
+    }
+}
 
 #[derive(Default)]
 struct TransactionState {
@@ -24,14 +61,16 @@ struct TransactionState {
 
 pub struct ClipboardTransactionService {
     app: AppHandle,
-    state: Mutex<TransactionState>,
+    state: Arc<Mutex<TransactionState>>,
+    standby: Mutex<Option<Standby<Result<HelperProcess, HelperFailure>>>>,
 }
 
 impl ClipboardTransactionService {
     pub fn new(app: AppHandle) -> Self {
         Self {
             app,
-            state: Mutex::new(TransactionState::default()),
+            state: Arc::new(Mutex::new(TransactionState::default())),
+            standby: Mutex::new(None),
         }
     }
 
@@ -76,7 +115,7 @@ impl ClipboardTransactionService {
     async fn deliver_locked(
         &self,
         request: DeliveryRequest,
-    ) -> Result<DeliveryReceipt, InjectError> {
+    ) -> Result<DeliveryOutcome, InjectError> {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = request;
@@ -104,7 +143,7 @@ impl ClipboardTransactionService {
                 "clipboard snapshot unavailable; retrying safe single-line Unicode delivery transaction_id={}",
                 helper_request.transaction_id
             );
-                let mut fallback_request = helper_request.clone();
+                let mut fallback_request = helper_request;
                 fallback_request.mode = Some(DeliveryMode::Unicode);
                 return self.execute_delivery_helper(&fallback_request).await;
             }
@@ -115,9 +154,18 @@ impl ClipboardTransactionService {
     async fn execute_delivery_helper(
         &self,
         helper_request: &HelperRequest,
-    ) -> Result<DeliveryReceipt, InjectError> {
+    ) -> Result<DeliveryOutcome, InjectError> {
         match self.run_helper(helper_request).await {
-            Ok(report) => self.receipt_from_report(report, helper_request.mode).await,
+            Ok(report) => {
+                let submission_observed_at = report.submission_observed_at;
+                let receipt = self
+                    .receipt_from_report(report, helper_request.mode)
+                    .await?;
+                Ok(DeliveryOutcome {
+                    receipt,
+                    submission_observed_at,
+                })
+            }
             Err(failure) => {
                 let mut receipt = DeliveryReceipt {
                     transaction_id: helper_request.transaction_id,
@@ -142,7 +190,10 @@ impl ClipboardTransactionService {
                         receipt.submission,
                         receipt.restoration
                     );
-                    Ok(receipt)
+                    Ok(DeliveryOutcome {
+                        receipt,
+                        submission_observed_at: None,
+                    })
                 }
             }
         }
@@ -181,6 +232,7 @@ impl ClipboardTransactionService {
             .message
             .unwrap_or_else(|| "paste helper rejected delivery".to_string());
         match code.as_str() {
+            "clipboard_changed" => Err(InjectError::ClipboardChanged),
             "clipboard_snapshot_unsupported" => {
                 Err(InjectError::ClipboardSnapshotUnsupported(message))
             }
@@ -212,14 +264,33 @@ impl ClipboardTransactionService {
         Some(terminal.receipt.restoration)
     }
 
-    async fn run_helper(&self, request: &HelperRequest) -> Result<HelperReport, HelperFailure> {
-        let command =
-            self.app.shell().sidecar(HELPER_NAME).map_err(|error| {
+    async fn launch(app: AppHandle) -> Result<HelperProcess, HelperFailure> {
+        tokio::task::spawn_blocking(move || {
+            let command = app.shell().sidecar(HELPER_NAME).map_err(|error| {
                 HelperFailure::new(None, format!("sidecar unavailable: {error}"))
             })?;
-        let (mut receiver, mut child) = command
-            .spawn()
-            .map_err(|error| HelperFailure::new(None, format!("sidecar start failed: {error}")))?;
+            command
+                .spawn()
+                .map_err(|error| HelperFailure::new(None, format!("sidecar start failed: {error}")))
+        })
+        .await
+        .map_err(|error| HelperFailure::new(None, format!("sidecar launch failed: {error}")))?
+    }
+
+    async fn run_helper(&self, request: &HelperRequest) -> Result<HelperReport, HelperFailure> {
+        let standby = if request.operation == HelperOperation::Deliver {
+            self.standby.lock().await.take()
+        } else {
+            None
+        };
+        let ready = match standby {
+            Some(process) => process.claim().await,
+            None => None,
+        };
+        let (mut receiver, mut child) = match ready {
+            Some(result) => result?,
+            None => Self::launch(self.app.clone()).await?,
+        };
         let mut payload = serde_json::to_vec(request)
             .map_err(|error| HelperFailure::new(None, error.to_string()))?;
         payload.push(b'\n');
@@ -312,6 +383,9 @@ fn apply_stdout_event(
                 ));
             }
             report.last_stage = Some(stage);
+            if stage == HelperStage::PasteSubmitted {
+                report.submission_observed_at = Some(Instant::now());
+            }
         }
         HelperEventKind::Terminal {
             receipt,
@@ -336,7 +410,40 @@ fn apply_stdout_event(
 
 #[async_trait]
 impl DeliveryExecutor for ClipboardTransactionService {
-    async fn deliver(&self, request: DeliveryRequest) -> Result<DeliveryReceipt, InjectError> {
+    fn warm_up(self: Arc<Self>) {
+        if self
+            .state
+            .try_lock()
+            .is_ok_and(|state| state.helper_ready.is_none())
+        {
+            tokio::spawn(async move {
+                let mut state = self.state.lock().await;
+                if let Err(error) = self.ensure_helper_ready(&mut state).await {
+                    log::warn!("paste helper self-check failed: {error}");
+                }
+            });
+        }
+    }
+
+    fn prepare(&self) -> Option<Arc<dyn DeliveryExecutor>> {
+        if self
+            .state
+            .try_lock()
+            .is_ok_and(|state| state.helper_ready == Some(false))
+        {
+            return None;
+        }
+        Some(Arc::new(Self {
+            app: self.app.clone(),
+            state: self.state.clone(),
+            standby: Mutex::new(Some(Standby::start(
+                Self::launch(self.app.clone()),
+                HELPER_BUDGET,
+            ))),
+        }))
+    }
+
+    async fn deliver(&self, request: DeliveryRequest) -> Result<DeliveryOutcome, InjectError> {
         let mut state = self.state.lock().await;
         self.ensure_helper_ready(&mut state).await?;
         self.deliver_locked(request).await
@@ -346,6 +453,7 @@ impl DeliveryExecutor for ClipboardTransactionService {
 #[derive(Default)]
 struct HelperReport {
     self_check: bool,
+    submission_observed_at: Option<Instant>,
     stderr_seen: bool,
     last_stage: Option<HelperStage>,
     terminal: Option<HelperTerminal>,
@@ -424,7 +532,7 @@ fn restoration_after_recovery(
 fn should_fallback_to_unicode(
     request: &HelperRequest,
     allowed: bool,
-    result: &Result<DeliveryReceipt, InjectError>,
+    result: &Result<DeliveryOutcome, InjectError>,
 ) -> bool {
     allowed
         && request.mode == Some(DeliveryMode::ClipboardPaste)
@@ -451,6 +559,97 @@ fn helper_target_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn standby_claim_waits_for_its_own_launch_even_when_other_sessions_cancel() {
+        let (release, launching) = oneshot::channel();
+        let standby = Standby::start(async move { launching.await.unwrap() }, HELPER_BUDGET);
+        let claim = tokio::spawn(standby.claim());
+        tokio::task::yield_now().await;
+        assert!(!claim.is_finished());
+        let (other, dropped) = oneshot::channel::<()>();
+        drop(Standby::start(async move { other }, HELPER_BUDGET));
+        assert!(tokio::time::timeout(HELPER_BUDGET, dropped)
+            .await
+            .unwrap()
+            .is_err());
+        release.send(42).unwrap();
+        assert_eq!(claim.await.unwrap(), Some(42));
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_launch_discards_the_unclaimed_process() {
+        let (started, wait_for_start) = oneshot::channel();
+        let (release, launching) = oneshot::channel();
+        let (resource, dropped) = oneshot::channel::<()>();
+        let standby = Standby::start(
+            async move {
+                started.send(()).unwrap();
+                launching.await.unwrap();
+                resource
+            },
+            HELPER_BUDGET,
+        );
+        wait_for_start.await.unwrap();
+        drop(standby);
+        release.send(()).unwrap();
+        assert!(tokio::time::timeout(HELPER_BUDGET, dropped)
+            .await
+            .unwrap()
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_dispatch_skips_launch_entirely() {
+        let (started, wait_for_start) = oneshot::channel();
+        drop(Standby::start(
+            async move {
+                started.send(()).unwrap();
+            },
+            HELPER_BUDGET,
+        ));
+        assert!(wait_for_start.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn expired_standby_releases_process_before_a_late_claim() {
+        let (resource, dropped) = oneshot::channel::<()>();
+        let standby = Standby::start(async move { resource }, Duration::from_millis(10));
+        assert!(tokio::time::timeout(HELPER_BUDGET, dropped)
+            .await
+            .unwrap()
+            .is_err());
+        assert!(standby.claim().await.is_none());
+    }
+
+    #[test]
+    fn only_a_valid_explicit_submission_event_sets_the_observation_time() {
+        let id = uuid::Uuid::new_v4();
+        let event = |sequence, stage| {
+            serde_json::to_vec(&HelperEvent {
+                protocol_version: PROTOCOL_VERSION,
+                transaction_id: id,
+                sequence,
+                event: HelperEventKind::Stage { stage },
+            })
+            .unwrap()
+        };
+        let mut report = HelperReport::default();
+        let mut seq = 0;
+        let mut accept = |report: &mut HelperReport, n, stage| {
+            apply_stdout_event(report, &mut seq, id, &event(n, stage)).is_ok()
+        };
+        assert!(accept(&mut report, 1, HelperStage::PasteSubmitting));
+        assert!(!accept(&mut report, 3, HelperStage::PasteSubmitted));
+        assert!(report.submission_observed_at.is_none());
+        assert!(accept(&mut report, 2, HelperStage::PasteSubmitted));
+        let observed = report.submission_observed_at.unwrap();
+        assert!(accept(&mut report, 3, HelperStage::RestoreStarted));
+        assert_eq!(report.submission_observed_at, Some(observed));
+        let mut recovery = HelperReport::default();
+        assert!(accept(&mut recovery, 4, HelperStage::RestoreStarted));
+        assert!(recovery.submission_observed_at.is_none());
+    }
 
     #[cfg(target_os = "windows")]
     #[test]
@@ -546,6 +745,11 @@ mod tests {
         ));
         assert!(should_fallback_to_unicode(&request, true, &unsupported));
         assert!(!should_fallback_to_unicode(&request, false, &unsupported));
+        assert!(!should_fallback_to_unicode(
+            &request,
+            true,
+            &Err(InjectError::ClipboardChanged),
+        ));
 
         let mut multiline = request.clone();
         multiline.text = Some("first\nsecond".to_string());

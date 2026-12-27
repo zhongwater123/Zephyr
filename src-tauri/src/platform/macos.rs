@@ -2,7 +2,7 @@ use super::{NativeConfirmation, PlatformRuntimeAdapters, PlatformServiceAdapters
 use crate::command_error::CommandResult;
 use crate::config::EndpointPurpose;
 use crate::desktop_support::{unsupported_platform, DesktopCapability, DesktopSupportPolicy};
-use crate::inject::{DeliveryExecutor, DeliveryReceipt, DeliveryRequest, InjectError};
+use crate::inject::{DeliveryExecutor, DeliveryOutcome, DeliveryRequest, InjectError};
 use crate::physical_shortcut::ShortcutBinding;
 use crate::shortcut_runtime::{
     KeyboardEngineDiagnostics, KeyboardEngineError, ShortcutEventHandler, ShortcutRuntimeFactory,
@@ -119,7 +119,7 @@ impl TargetPort for UnsupportedTargetPort {
 
 #[async_trait]
 impl DeliveryExecutor for UnsupportedDeliveryExecutor {
-    async fn deliver(&self, _request: DeliveryRequest) -> Result<DeliveryReceipt, InjectError> {
+    async fn deliver(&self, _request: DeliveryRequest) -> Result<DeliveryOutcome, InjectError> {
         Err(InjectError::UnsupportedCapability {
             capability: DesktopCapability::AutomaticTextDelivery.as_str(),
             message: "automatic text delivery is unsupported on macOS".to_string(),

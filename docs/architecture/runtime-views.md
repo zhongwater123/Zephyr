@@ -30,11 +30,22 @@ sequenceDiagram
     participant TX as ClipboardTransactionService
     participant HELP as Paste helper
     participant STORE as History / Pending
+    opt 首次进入录音
+        ACT->>TX: 异步自检，不传入目标或文本
+        TX->>HELP: SelfCheck
+    end
+    opt Fast 等待最后一个 ASR final
+        FIN->>TX: 预启动本次会话的 helper，保持 stdin 为空
+    end
     FIN->>FIN: 冻结完整 ASR final
     alt Fast
         FIN->>FIN: 保留原文 / asr_direct
     else 三档润色
+        FIN->>TX: 预启动本次会话的 helper，保持 stdin 为空
+        FIN->>FIN: 首次校验内置 Prompt 并复用，目录来源每次重新校验
         FIN->>LLM: 冻结原文与处理计划
+        LLM->>LLM: 按用途核验授权，读取部署凭据或异步等待系统凭据
+        Note over LLM: 系统读取期间并行组装请求，返回后复核授权。HTTP 状态非 200 时无需等待正文。
         LLM-->>FIN: 最终文本或处理错误
         FIN->>FIN: 非取消错误选择原文 / asr_fallback
     end
@@ -44,14 +55,17 @@ sequenceDiagram
     opt 校验通过且获准提交
         FIN->>DEL: inject_with_intent(SmartDictation)
         DEL->>TX: ClipboardPaste 请求
-        TX->>TX: 串行事务与 helper 自检
+        TX->>TX: 取得事务锁并确认自检通过
         TX->>HELP: Deliver
-        HELP-->>TX: 阶段事件与回执
+        Note over HELP: 剪贴板路径先加密保存原内容，覆盖前在锁内复核序号与目标，提交前再复核目标
+        HELP-->>TX: 阶段事件，观察到 paste_submitted 时单独计时
+        HELP-->>TX: 终态回执
         TX-->>DEL: 提交状态与恢复状态
         DEL-->>FIN: 回执或错误
         alt Submitted
             FIN->>STORE: 按策略提交历史与 provenance
-            Note over FIN,STORE: 当前代码记为交付完成；不证明编辑器已插入文本
+            STORE-->>FIN: 写入成功、失败或按策略跳过
+            Note over FIN,STORE: 写入成功且开启自动整理时，后台检查可学习记录数量。会话结束无需等待整理。
         else NotSubmitted 或错误
             FIN->>STORE: Pending / Retryable
         else Unknown
@@ -61,7 +75,13 @@ sequenceDiagram
     end
 ```
 
-Finalize 在申请授权前及收到授权回执后检查取消；授权或取消检查失败时不调用交付执行器。捕获明确失败且尚未写入剪贴板时，单行文本才可能通过 helper 改走 Unicode；helper 无法启动时没有独立进程内回退。恢复失败或被并发复制打断不意味着可以再次输入。
+Windows 首次进入录音时异步自检，使用空快照和消息窗口，不读取剪贴板。交付仍须在同一事务锁下确认自检成功。在等待 ASR final（Fast）或润色结果（其余三档）时，当前会话可提前启动一个进程。进程在标准输入上等待，不持有事务锁，也没有目标或正文。取消、校验失败、授权被拒或空等 3 秒后关闭标准输入，未收到请求的进程直接退出。预启动过期后，交付按需启动新进程。正式请求仍有独立的 3 秒超时。
+
+Finalize 在申请授权前及收到授权回执后检查取消，只有通过授权和取消检查才提交交付请求。捕获明确失败且尚未写入剪贴板时，单行文本才可能通过 helper 改走 Unicode。helper 无法启动时没有独立进程内回退。恢复失败或被并发复制打断不意味着可以再次输入。
+
+首次交付和用户主动重投共用一个按需打开的历史写连接。每条历史独立提交，写入失败时丢弃连接，不重放该条记录。数据库继续采用 WAL、NORMAL 同步和 3 秒忙等待，写连接在事务提交后请求被动检查点。历史编辑、删除、清空、关闭历史或应用退出时释放空闲写连接。提交回执只表明输入事件已提交，无法确认编辑器显示时间。
+
+Windows helper 在覆盖前发现剪贴板序号变化或不可确认时，以 `clipboard_changed` 进入待处理区，不自动改走 Unicode。初次编码超过 4 KiB 的快照将原数据一次写入 `.ztxn`，后续阶段原子更新与原快照摘要绑定的 `.zstage`。两个文件都由 DPAPI 保护。小快照沿用单文件更新。恢复需要匹配的事务、序号、标记和载荷摘要，缺失或损坏的阶段记录不能授权恢复大快照。正常提交后的 500 ms 仍用于保留载荷。
 
 <details>
 <summary>历史全链路视图：录音、快捷键、Pending、配置、部署与异常恢复（尚未整体复核）</summary>
@@ -100,14 +120,21 @@ sequenceDiagram
     VC->>PRE: begin + Starting
     VC->>START: StartJob(sessionId, config snapshot)
     START->>WIN: 捕获 HWND/PID/创建时间/EXE
-    START->>START: 组合热词 + 构造 Provider
     START->>AUD: Start(sessionId, 200ms, data capacity=32)
-    Note over AUD: AudioSessionActor mailbox 容量 4；独占 Recorder
+    Note over AUD: AudioSessionActor mailbox 容量 4，每次录音独占一个新设备流
     AUD-->>START: AudioStreamInfo / error
+    START->>START: 成功且未取消时，按本次配置构造 Provider 和延迟读取热词的任务
     START-->>VC: StartFinished(sessionId, PreparedSession)
+    VC->>ASR: 校验当前会话后启动 Provider task
     VC->>RT: reducer -> Recording
     VC->>PRE: Recording + 模式化结束提示
-    VC->>ASR: 启动 Provider task
+    par 建立连接
+        ASR->>ASR: 并行准备系统信任证书和 TCP 连接，随后完成 TLS 与 WebSocket 握手
+    and 启用热词时
+        ASR->>DB: 后台只读查询已提交的热词和本次目标应用上下文
+        DB-->>ASR: 会话提示，读取失败时为空
+    end
+    ASR->>ASR: 连接和提示就绪后发送首个配置请求
     loop 录音期间
         AUD->>ASR: PCM chunk（有界背压）
         ASR-->>PRE: PresentationEvent（非权威字符进度）
@@ -125,14 +152,18 @@ sequenceDiagram
         Note over VC,AUD: 迟到 StartFinished 被丢弃并再次请求取消；不进入 ASR 或 Delivery
     else Recording
         VC->>RT: reducer -> Stopping
+        VC->>VC: 关闭本会话的音频入口并记录结束时间
         VC->>AUD: Stop(sessionId)
     end
     opt 已进入 Stopping
+        AUD->>ASR: 分离回调缓冲区，发送本次剩余 PCM 和结束标记
         AUD-->>VC: AudioStopped(sessionId, duration)
+        Note over AUD: 在阻塞线程池释放设备，完成后才可打开下一条流
         VC->>RT: reducer -> Transcribing
         VC->>FIN: move FinalizationJob（不含 Runtime）
         FIN->>ASR: 等待 final（有超时与取消）
-        ASR-->>FIN: final text
+        Note over ASR: 有界队列按顺序处理数据帧与断线。已确认分句仅用于预览，尾包发送后才接受完整定稿。
+        ASR-->>FIN: 非空结束包中的完整文本，空结束包返回 NoSpeech
         FIN->>DEL: validate(text, captured target)
         DEL->>WIN: 复验身份 + 当前前台 HWND
         alt 目标和文本有效
@@ -141,7 +172,7 @@ sequenceDiagram
             VC-->>FIN: authorize + Pasting
             DEL->>APP: Unicode SendInput 或显式兼容模式
             APP-->>DEL: 注入成功
-            DEL->>DB: 写历史；随后触发热词整理
+            DEL->>DB: 按策略写入历史，成功后按配置异步检查热词批次
             FIN->>VC: FinalizationFinished(Delivered)
             VC->>RT: metrics + complete
         else 目标变化、文本无效或注入失败
@@ -206,7 +237,9 @@ sequenceDiagram
 
 - 120 秒 deadline 和匹配当前 Activation 的模式化 finish（Hold 的真实 Released 或 Toggle 的第二次 Pressed）进入相同的幂等 finalize 路径；迟到或其他 Activation 的 finish/cancel 被忽略。
 - Starting 阶段收到匹配 finish 时立即从 runtime 移除会话，触发启动取消令牌和 AudioSessionActor cancel，并丢弃迟到的 StartFinished；该路径不进入 ASR、智能成稿或 Delivery。
-- 音频队列 Full、用户取消、provider 拒绝或控制通道失败都会取消当前会话并禁止交付。
+- 每次启动时重新选择默认输入设备，并在设备协商和启动前后检查取消。音频回调只写入本次录音的缓冲区。结束时不保留跨会话的预录数据，下一次录音也不会复用旧设备流。
+- 语音控制器接受停止请求时关闭本次音频入口。已经进入处理的回调可以完成，后续回调不再采纳。录音时长以首次关闭入口的时间为准，停止命令排队和设备释放不计入最短时长判断。音频执行器同时监听会话取消令牌，取消命令因队列满而未入队时仍能释放设备。
+- 音频队列 Full、用户取消、provider 拒绝或控制通道失败都会取消当前会话并禁止交付。录音超时和溢出共用一个监视任务，录音结束或取消时退出。停止录音时再次检查是否曾溢出，避免队列排空后误交付。
 - 旧 session 的 provider 完成只能记录，不能修改当前状态或产生文本副作用。
 - provider final 最长等待路径由 preview 是否存在决定；取消令牌可提前终止等待。
 - 每个已接受会话固定开始时的配置 revision、Provider 和注入策略快照；配置变更只影响后续会话。
@@ -363,8 +396,12 @@ sequenceDiagram
 
 partial checkpoint 最多每 500ms 一次；provider canonical final 在成功终止事件之前单独保存。Writer 在处理 `AttemptEnded` 前先排空 gap 与已接收音频，正常退出最多等待 500ms；writer panic 被自身线程捕获并只更新 health。
 
-成功交付时，正式历史提交成功或历史被策略关闭都会删除恢复材料；正式历史写入失败则保留材料并记录 `history_write_failed`。失败材料默认 7 天，内容无关聚合默认 30 天。启动时未结束会话转为 `interrupted`：只有持久化音频子授权的 `.pcm.part` 会封存为 `truncated`，孤儿和未授权文件被删除。panic emergency 合法行导入后移除，坏行或失败行留待重试。
+新事件、固定状态变更、删除和退出请求都可唤醒写线程。活跃期间、容量超限或维护报错时按秒检查，空闲时按未固定记录和聚合数据的最近到期时间安排维护，最长等待 60 秒。写线程利用数据库已有的会话与序号索引分配下一个事件序号，结束后无需在内存中保留每个会话的计数器。
 
-前端 History Dialog 通过独立 `incidentApi` 聚合恢复项。音频以二进制 IPC 转 WAV；Blob URL 在替换和卸载时撤销。诊断 ZIP 默认不含文本、音频或普通日志；勾选文本只加入 partial/final，不隐式加入 target app。普通日志选项当前截取最近日志尾部、上限 256KB，并统一脱敏。
+写线程收到结束事件并排空音频后，先释放本次采集授权，避免收尾报错时迟到的内容再次落盘。成功交付且正式历史提交成功或被策略关闭时，直接删除临时音频并清理其他恢复材料。如果临时音频无法直接删除，仍走封存、建索引和删除流程。正式历史写入失败则保留材料并记录 `history_write_failed`。
+
+失败材料默认保留 7 天，内容无关聚合默认保留 30 天。启动时未结束会话转为 `interrupted`。只有持久化音频子授权的 `.pcm.part` 会封存为 `truncated`，孤儿和未授权文件被删除。panic emergency 合法行导入后移除，坏行或失败行留待重试。
+
+前端 History Dialog 通过独立 `incidentApi` 聚合恢复项。复制与导出按指定 ID 查询，沿用列表的可见性条件。音频以二进制 IPC 转 WAV，Blob URL 在替换和卸载时撤销。默认导出诊断 ZIP 不读取恢复文本、音频文件或普通日志，勾选文本只加入 partial/final，不隐式加入 target app。普通日志选项当前截取最近日志尾部、上限 256KB，并统一脱敏。
 
 </details>

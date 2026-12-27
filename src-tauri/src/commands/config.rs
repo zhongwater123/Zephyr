@@ -351,10 +351,14 @@ pub fn set_history_enabled(
     let current = services.config.snapshot();
     require_revision(&current, expected_revision)?;
     let next = history_enabled_config(current, enabled);
-    services
+    let committed = services
         .config
         .commit_config(expected_revision, next)
-        .map_err(map_config_error)
+        .map_err(map_config_error)?;
+    if !enabled {
+        services.history.release_idle_writer();
+    }
+    Ok(committed)
 }
 
 #[tauri::command]

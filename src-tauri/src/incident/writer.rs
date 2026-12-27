@@ -23,7 +23,6 @@ pub struct VaultWriter {
     audio: HashMap<String, OpenAudio>,
     pending_audio_gaps: HashSet<Arc<str>>,
     policies: HashMap<String, AttemptPolicy>,
-    event_sequences: HashMap<String, u64>,
     artifact_capture_paused: bool,
 }
 
@@ -35,7 +34,6 @@ impl VaultWriter {
             audio: HashMap::new(),
             pending_audio_gaps: HashSet::new(),
             policies: HashMap::new(),
-            event_sequences: HashMap::new(),
             artifact_capture_paused: false,
         }
     }
@@ -268,15 +266,18 @@ impl VaultWriter {
                 discard_recovery_material,
                 ended_at_utc_ms,
             } => {
-                self.seal_audio(&attempt_id)?;
-                if outcome == super::model::TerminalOutcome::Succeeded && discard_recovery_material
-                {
+                // Late chunks or transcripts must not reopen capture, even
+                // when a filesystem operation or the final rollup fails.
+                self.pending_audio_gaps.remove(attempt_id.as_str());
+                let policy = self.policies.remove(&attempt_id);
+                let retention = policy.as_ref().map(|p| p.retention_days).unwrap_or(7);
+                let rollup_days = policy.map(|p| p.success_rollup_days).unwrap_or(30);
+                let discard = outcome == super::model::TerminalOutcome::Succeeded
+                    && discard_recovery_material;
+                self.finish_audio(&attempt_id, retention, discard)?;
+                if discard {
                     self.delete_artifacts(&attempt_id)?;
                 }
-                let retention = self
-                    .policy(&attempt_id)
-                    .map(|p| p.retention_days)
-                    .unwrap_or(7);
                 let expires = ended_at_utc_ms.saturating_add(i64::from(retention) * 86_400_000);
                 self.connection
                     .execute(
@@ -285,9 +286,7 @@ impl VaultWriter {
                         params![attempt_id, ended_at_utc_ms, outcome.as_str(), expires],
                     )
                     .map_err(|error| error.to_string())?;
-                self.rollup(&attempt_id, outcome.as_str(), ended_at_utc_ms)?;
-                self.policies.remove(&attempt_id);
-                Ok(())
+                self.rollup(rollup_days, outcome.as_str(), ended_at_utc_ms)
             }
             IncidentEvent::FrontendFailure {
                 attempt_id,
@@ -342,7 +341,7 @@ impl VaultWriter {
         }
     }
 
-    pub fn maintenance(&mut self) -> Result<bool, String> {
+    pub fn maintenance(&mut self) -> Result<(bool, Option<i64>), String> {
         let now = utc_ms();
         let mut statement = self.connection.prepare(
             "SELECT attempt_id FROM voice_attempts WHERE pinned=0 AND expires_at_utc_ms IS NOT NULL AND expires_at_utc_ms < ?1"
@@ -363,9 +362,10 @@ impl VaultWriter {
                 [now],
             )
             .map_err(|error| error.to_string())?;
-        let degraded = self.directory_size()? > self.storage_limit_bytes()?;
+        let (storage_limit, next_expiry) = self.storage_limits_and_expiry()?;
+        let degraded = self.directory_size()? > storage_limit;
         self.artifact_capture_paused = degraded;
-        Ok(degraded)
+        Ok((degraded, next_expiry))
     }
 
     fn start_attempt(
@@ -482,22 +482,26 @@ impl VaultWriter {
         Ok(())
     }
 
-    fn seal_audio(&mut self, id: &str) -> Result<(), String> {
+    fn finish_audio(&mut self, id: &str, retention: u16, discard: bool) -> Result<(), String> {
         let Some(mut audio) = self.audio.remove(id) else {
             return Ok(());
         };
+        let part = artifact_path(&self.paths, &audio.part_name)?;
+        // Avoid syncing, re-reading and indexing audio just to delete it.
+        // If unlinking the open file fails, keep the normal seal and
+        // indexed deletion path so a failed cleanup remains retryable.
+        if discard && fs::remove_file(&part).is_ok() {
+            return Ok(());
+        }
         audio.file.flush().map_err(|error| error.to_string())?;
         audio.file.sync_data().map_err(|error| error.to_string())?;
         drop(audio.file);
         let sealed_name = format!("{id}.pcm");
-        let part = self.paths.artifacts.join(&audio.part_name);
         let sealed = self.paths.artifacts.join(&sealed_name);
         fs::rename(&part, &sealed).map_err(|error| error.to_string())?;
         let digest = sha256_file(&sealed)?;
         let completeness = if audio.has_gap { "gapped" } else { "complete" };
-        let expires = utc_ms().saturating_add(
-            i64::from(self.policy(id).map(|p| p.retention_days).unwrap_or(7)) * 86_400_000,
-        );
+        let expires = utc_ms().saturating_add(i64::from(retention) * 86_400_000);
         self.connection.execute(
             "INSERT INTO recovery_artifacts(attempt_id,artifact_kind,relative_path,artifact_completeness,byte_size,sha256_hex,expires_at_utc_ms,sealed_at_utc_ms)
              VALUES(?1,'audio_pcm',?2,?3,?4,?5,?6,?7)
@@ -565,18 +569,29 @@ impl VaultWriter {
         monotonic_us: Option<u64>,
         attributes: serde_json::Value,
     ) -> Result<(), String> {
-        let sequence = self.event_sequences.entry(id.to_string()).or_insert(0);
-        *sequence = sequence.saturating_add(1);
-        self.connection.execute(
-            "INSERT OR IGNORE INTO incident_events(attempt_id,sequence_number,event_name,monotonic_us,attributes_json,created_at_utc_ms)
-             VALUES(?1,?2,?3,?4,?5,?6)",
-            params![id, *sequence, name, monotonic_us, attributes.to_string(), utc_ms()],
-        ).map_err(|error| error.to_string())?;
+        // The existing (attempt_id, sequence_number) unique index supplies
+        // the previous number in the same statement, even after a restart.
+        self.connection
+            .prepare_cached(
+                "INSERT INTO incident_events(attempt_id,sequence_number,event_name,
+                    monotonic_us,attributes_json,created_at_utc_ms)
+                 VALUES(?1, COALESCE((SELECT MAX(sequence_number) FROM incident_events
+                    WHERE attempt_id=?1),0)+1, ?2, ?3, ?4, ?5)",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    id,
+                    name,
+                    monotonic_us,
+                    attributes.to_string(),
+                    utc_ms()
+                ])
+            })
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
-    fn rollup(&self, id: &str, outcome: &str, ended: i64) -> Result<(), String> {
-        let days = self.policy(id).map(|p| p.success_rollup_days).unwrap_or(30);
+    fn rollup(&self, days: u16, outcome: &str, ended: i64) -> Result<(), String> {
         let date = chrono::DateTime::from_timestamp_millis(ended)
             .unwrap_or_default()
             .format("%Y-%m-%d")
@@ -612,16 +627,22 @@ impl VaultWriter {
         Ok(total)
     }
 
-    fn storage_limit_bytes(&self) -> Result<u64, String> {
-        let limit: Option<u32> = self
+    fn storage_limits_and_expiry(&self) -> Result<(u64, Option<i64>), String> {
+        // Fold both deadlines into the capacity query. Pinned attempts
+        // become eligible again when the UI wakes the writer after unpin.
+        let (limit, attempt, rollup): (Option<u32>, Option<i64>, Option<i64>) = self
             .connection
             .query_row(
-                "SELECT MAX(storage_limit_mb) FROM voice_attempts",
+                "SELECT MAX(storage_limit_mb),
+                        MIN(CASE WHEN pinned=0 THEN expires_at_utc_ms END),
+                        (SELECT MIN(expires_at_utc_ms) FROM daily_metric_rollups)
+                 FROM voice_attempts",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|error| error.to_string())?;
-        Ok(u64::from(limit.unwrap_or(512)) * 1024 * 1024)
+        let next_expiry = attempt.into_iter().chain(rollup).min();
+        Ok((u64::from(limit.unwrap_or(512)) * 1024 * 1024, next_expiry))
     }
 }
 

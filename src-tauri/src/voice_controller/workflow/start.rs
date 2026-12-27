@@ -98,13 +98,6 @@ async fn prepare_start(job: StartJob) -> StartOutcome {
     let preview_state = Arc::new(tokio::sync::Mutex::new(TranscriptPreviewState::default()));
     let incident_audio_tap =
         content_enabled.then(|| IncidentAudioTap::new(incident_sink.clone(), attempt_id.clone()));
-    let asr_hints = match hotwords::compose_asr_hints(&config, &app_context) {
-        Ok(hints) => hints,
-        Err(error) => {
-            log::warn!("failed to compose ASR hotword hints: {error}");
-            None
-        }
-    };
     let stream_info = match audio
         .start(
             session_id,
@@ -117,6 +110,11 @@ async fn prepare_start(job: StartJob) -> StartOutcome {
         .await
     {
         Ok(stream_info) => stream_info,
+        Err(_) if cancellation.is_cancelled() => {
+            let mut incident = IncidentAttemptGuard::new(incident_sink, attempt_id);
+            incident.cancel(IncidentStage::Capture, "session_cancelled");
+            return StartOutcome::Cancelled { session_id };
+        }
         Err(message) => {
             let mut incident = IncidentAttemptGuard::new(incident_sink, attempt_id);
             incident.record_failure(
@@ -133,6 +131,7 @@ async fn prepare_start(job: StartJob) -> StartOutcome {
         }
     };
 
+    let started_at = Instant::now();
     if cancellation.is_cancelled() {
         audio.cancel(session_id).await;
         let mut incident = IncidentAttemptGuard::new(incident_sink, attempt_id);
@@ -141,6 +140,7 @@ async fn prepare_start(job: StartJob) -> StartOutcome {
     }
 
     let provider = services.provider.build(&config);
+    let asr_hints = hotwords::session_hints(&config, &app_context);
     let deadline_cancellation = Arc::new(SessionCancellation::default());
     StartOutcome::Started(StartedSession {
         prepared: PreparedSession {
@@ -157,7 +157,7 @@ async fn prepare_start(job: StartJob) -> StartOutcome {
             cancellation,
             deadline_cancellation,
             audio_queue,
-            started_at: Instant::now(),
+            started_at,
             config,
             activation_intent,
             asr_hints,

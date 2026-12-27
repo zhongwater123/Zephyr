@@ -1,7 +1,7 @@
 use crate::history::{AppContext, HistoryProvenance};
 use crate::hotwords;
 use crate::inject::{
-    DeliveryExecutor, DeliveryMode, DeliveryReceipt, DeliveryRequest, InjectError,
+    DeliveryExecutor, DeliveryMode, DeliveryOutcome, DeliveryRequest, InjectError,
 };
 use crate::services::AppServices;
 use crate::target;
@@ -126,7 +126,7 @@ impl DeliveryService {
         executor: Arc<dyn DeliveryExecutor>,
         requested_mode: DeliveryMode,
         intent: DeliveryIntent,
-    ) -> Result<DeliveryReceipt, DeliveryFailure> {
+    ) -> Result<DeliveryOutcome, DeliveryFailure> {
         let transaction_id = Uuid::new_v4();
         let mode = match intent {
             DeliveryIntent::Legacy => requested_mode,
@@ -152,10 +152,10 @@ impl DeliveryService {
             .await
             .map_err(|error| map_inject_error(error, intent, mode));
         match &result {
-            Ok(receipt) => log::info!(
+            Ok(outcome) => log::info!(
                 "delivery_inject_finished transaction_id={transaction_id} submission={:?} restoration={:?} elapsed_ms={}",
-                receipt.submission,
-                receipt.restoration,
+                outcome.receipt.submission,
+                outcome.receipt.restoration,
                 started.elapsed().as_millis()
             ),
             Err(error) => log::warn!(
@@ -204,9 +204,27 @@ impl DeliveryService {
                 false
             }
         };
-        if wrote_history && hotwords::should_auto_organize(&config) {
+        if wrote_history && config.hotword_agent_enabled {
             let agent = self.services.hotword_agent.clone();
+            let settings = self.services.config.clone();
             tauri::async_runtime::spawn(async move {
+                // Only the history commit determines the delivery outcome.
+                // SQLite contention in optional learning must not hold the actor.
+                match tauri::async_runtime::spawn_blocking(hotwords::auto_batch_ready).await {
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) => return,
+                    Ok(Err(error)) => {
+                        log::warn!("failed to check automatic hotword batch: {error}");
+                        return;
+                    }
+                    Err(error) => {
+                        log::warn!("automatic hotword batch worker failed: {error}");
+                        return;
+                    }
+                }
+                if !automatic_organization_allowed(&config, &settings.snapshot()) {
+                    return;
+                }
                 if let Err(error) = agent.organize(config, false).await {
                     log::warn!("failed to auto organize hotwords after delivery: {error}");
                 }
@@ -214,6 +232,18 @@ impl DeliveryService {
         }
         wrote_history
     }
+}
+
+fn automatic_organization_allowed(
+    session: &crate::config::AppConfig,
+    current: &crate::config::AppConfig,
+) -> bool {
+    current.hotword_agent_enabled
+        && current.hotword_agent_base_url == session.hotword_agent_base_url
+        && current.is_endpoint_trusted(
+            &session.hotword_agent_base_url,
+            crate::config::EndpointPurpose::HotwordAgent,
+        )
 }
 
 fn validate_delivery_target(
@@ -252,6 +282,10 @@ fn map_inject_error(
                 "delivery_helper_unavailable"
             },
             message: format!("安全交付辅助进程不可用，结果已进入待处理区：{message}"),
+        },
+        InjectError::ClipboardChanged => DeliveryFailure {
+            code: "clipboard_changed",
+            message: "剪贴板内容已变化或无法确认，本次未粘贴。请在待处理区继续。".to_string(),
         },
         InjectError::ClipboardSnapshotUnsupported(message) => DeliveryFailure {
             code: "clipboard_snapshot_unsupported",
@@ -340,6 +374,43 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, "multiline_delivery_requires_user_action");
+    }
+
+    #[test]
+    fn delayed_auto_organization_respects_disable_or_revoked_trust() {
+        use crate::config::{AppConfig, EndpointPurpose, TrustedEndpoint};
+        let session = AppConfig {
+            hotword_agent_enabled: true,
+            hotword_agent_base_url: "https://custom.example/v1".into(),
+            trusted_endpoints: vec![TrustedEndpoint {
+                origin: "https://custom.example:443".into(),
+                purpose: EndpointPurpose::HotwordAgent,
+            }],
+            ..AppConfig::default()
+        };
+        let mut current = session.clone();
+        assert!(automatic_organization_allowed(&session, &current));
+        current.hotword_agent_enabled = false;
+        assert!(!automatic_organization_allowed(&session, &current));
+        current.hotword_agent_enabled = true;
+        current.hotword_agent_base_url = "https://custom.example/other".into();
+        assert!(!automatic_organization_allowed(&session, &current));
+        current
+            .hotword_agent_base_url
+            .clone_from(&session.hotword_agent_base_url);
+        current.trusted_endpoints.clear();
+        assert!(!automatic_organization_allowed(&session, &current));
+    }
+
+    #[test]
+    fn concurrent_copy_has_a_distinct_pending_reason() {
+        let failure = map_inject_error(
+            InjectError::ClipboardChanged,
+            DeliveryIntent::SmartDictation,
+            DeliveryMode::ClipboardPaste,
+        );
+        assert_eq!(failure.code, "clipboard_changed");
+        assert!(failure.message.contains("未粘贴"));
     }
 
     #[test]

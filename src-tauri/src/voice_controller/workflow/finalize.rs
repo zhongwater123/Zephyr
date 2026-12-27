@@ -13,6 +13,7 @@ use crate::provider::ProviderError;
 use crate::text_processing::{
     ActivationIntent, FrozenTranscript, PolishLevel, ProcessingPlan, ProcessingRequest,
 };
+use std::time::Instant;
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 
@@ -23,11 +24,8 @@ fn should_start_text_processing(polish_level: PolishLevel) -> bool {
     !polish_level.is_fast()
 }
 
-fn asr_direct_delivery(transcript: &FrozenTranscript) -> (String, HistoryProvenance) {
-    (
-        transcript.as_str().to_string(),
-        HistoryProvenance::asr_direct(),
-    )
+fn asr_direct_delivery(transcript: FrozenTranscript) -> (String, HistoryProvenance) {
+    (transcript.into_inner(), HistoryProvenance::asr_direct())
 }
 
 pub(crate) fn spawn_finalization(job: FinalizationJob, events: VoiceInternalEventSink) {
@@ -49,6 +47,8 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
     } = job;
     let SessionResources {
         session_id,
+        begin_submitted_at,
+        finish_submitted_at,
         attempt_id,
         provider_task,
         mut provider_result,
@@ -57,16 +57,23 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
         target,
         cancellation,
         deadline_cancellation: _,
-        audio_queue: _,
+        audio_queue,
         started_at,
         config,
         state_tx: _,
         activation_intent,
     } = session;
     let mut incident = IncidentAttemptGuard::new(services.incidents.sink(), attempt_id);
-    let has_preview = !preview_state.lock().await.rendered_text().trim().is_empty();
+    let text = preview_state.lock().await.rendered_text();
+    let has_preview = !text.trim().is_empty();
+    let polish_level = PolishLevel::try_from(config.polish_level).unwrap_or_default();
+    // Overlap process startup with the last network wait. No payload leaves
+    // this workflow until validation and the actor's authorization below.
+    let mut prepared_executor = None;
+    if polish_level.is_fast() && !cancellation.is_cancelled() {
+        prepared_executor = executor.prepare();
+    }
     if has_preview {
-        let text = preview_state.lock().await.rendered_text();
         let _ = events
             .send(VoiceInternalEvent::FinalizationProgress { session_id, text })
             .await;
@@ -165,6 +172,7 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
         Some(Err(_)) => return final_timeout(session_id, &provider_task, &mut incident),
     };
 
+    let final_received_at = Instant::now();
     crate::provider::diagnostics::log_text(crate::provider::diagnostics::AsrTextTrace {
         stage: "aggregate_final",
         session_id,
@@ -199,7 +207,7 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
         started_at.elapsed().as_micros().min(u64::MAX as u128) as u64,
     );
     incident.stage(IncidentStage::Asr, IncidentStageOutcome::Succeeded, None);
-    let frozen_transcript = match FrozenTranscript::new(transcript.clone()) {
+    let frozen_transcript = match FrozenTranscript::new(transcript) {
         Ok(value) => value,
         Err(_) => {
             incident.cancel(IncidentStage::Asr, "empty_final_transcript");
@@ -212,13 +220,6 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
     match activation_intent {
         ActivationIntent::SmartDictation => {}
     }
-    let polish_level = PolishLevel::try_from(config.polish_level).unwrap_or_default();
-    let plan = ProcessingPlan::new(
-        config.revision,
-        polish_level,
-        target.context().application_key.clone(),
-        app_context.app_name.clone(),
-    );
     let processing_attempt = if !should_start_text_processing(polish_level) {
         incident.stage(
             IncidentStage::Processing,
@@ -227,16 +228,24 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
         );
         None
     } else {
+        prepared_executor = executor.prepare();
         incident.stage(
             IncidentStage::Processing,
             IncidentStageOutcome::Running,
             None,
         );
         let processing_started = std::time::Instant::now();
+        let plan = ProcessingPlan::new(
+            config.revision,
+            polish_level,
+            target.context().application_key.clone(),
+            app_context.app_name.clone(),
+        );
+        let deadline = plan.deadline;
         let processing_result = match services.prompt_repository.load() {
             Ok(prompt) => {
                 let request = ProcessingRequest {
-                    plan: plan.clone(),
+                    plan,
                     prompt,
                     transcript: frozen_transcript.clone(),
                 };
@@ -265,11 +274,11 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
             processing_elapsed.as_secs_f64() * 1_000.0,
             "milliseconds",
         );
-        Some((processing_result, processing_elapsed))
+        Some((processing_result, processing_elapsed, deadline))
     };
     let (delivery_text, provenance) = match processing_attempt {
-        None => asr_direct_delivery(&frozen_transcript),
-        Some((Ok(output), _)) => {
+        None => asr_direct_delivery(frozen_transcript),
+        Some((Ok(output), _, _)) => {
             incident.stage(
                 IncidentStage::Processing,
                 IncidentStageOutcome::Succeeded,
@@ -277,17 +286,17 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
             );
             let provenance = HistoryProvenance::smart_processed(
                 format!("smart_polish_l{}", output.polish_level.as_u8()),
-                output.prompt_version.clone(),
+                output.prompt_version,
             );
             (output.text, provenance)
         }
-        Some((Err((reason_code, message)), processing_elapsed)) => {
+        Some((Err((reason_code, message)), processing_elapsed, deadline)) => {
             let diagnostic = format!(
                 "{message}; polish_level={}; target_executable={}; elapsed_ms={}; deadline_ms={}",
-                plan.polish_level.as_u8(),
-                plan.target_executable,
+                polish_level.as_u8(),
+                target.context().application_key,
                 processing_elapsed.as_millis(),
-                plan.deadline.as_millis(),
+                deadline.as_millis(),
             );
             incident.record_failure(
                 IncidentStage::Processing,
@@ -299,12 +308,13 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
                 "smart dictation processing failed; using frozen ASR fallback: {diagnostic}"
             );
             (
-                frozen_transcript.as_str().to_string(),
+                frozen_transcript.into_inner(),
                 HistoryProvenance::asr_fallback(),
             )
         }
     };
 
+    let selected_at = Instant::now();
     let delivery = DeliveryService::new(services.clone(), targets);
     let delivery_intent = DeliveryIntent::SmartDictation;
     incident.stage(IncidentStage::Delivery, IncidentStageOutcome::Running, None);
@@ -362,17 +372,18 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
         text: &delivery_text,
     });
 
-    let receipt = match delivery
+    let inject_at = Instant::now();
+    let outcome = match delivery
         .inject_with_intent(
             delivery_text.clone(),
             target.clone(),
-            executor,
+            prepared_executor.unwrap_or(executor),
             delivery_mode,
             delivery_intent,
         )
         .await
     {
-        Ok(receipt) => receipt,
+        Ok(outcome) => outcome,
         Err(error) => {
             incident.record_failure(
                 IncidentStage::Delivery,
@@ -395,6 +406,7 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
             };
         }
     };
+    let receipt = outcome.receipt;
     match receipt.submission {
         SubmissionState::NotSubmitted => {
             let message = "未向目标提交任何输入事件".to_string();
@@ -440,7 +452,38 @@ async fn finalize(job: FinalizationJob, events: &VoiceInternalEventSink) -> Fina
                 },
             };
         }
-        SubmissionState::Submitted => {}
+        SubmissionState::Submitted => {
+            // A deadline stop has no user Finish. Don't mix it into release timings.
+            if let Some(finish) = finish_submitted_at {
+                let receipt_at = Instant::now();
+                let first_text_at = preview_state
+                    .lock()
+                    .await
+                    .first_text_at()
+                    .unwrap_or(final_received_at)
+                    .min(final_received_at);
+                let capture = audio_queue.capture_timing().map(|timing| format!(
+                    " begin_to_first_input_us={} finish_to_input_closed_us={} finish_to_tail_queued_us={}",
+                    timing.first_input.duration_since(begin_submitted_at).as_micros(),
+                    timing.input_closed.duration_since(finish).as_micros(),
+                    timing.tail_queued.duration_since(finish).as_micros(),
+                )).unwrap_or_default();
+                log::info!(
+                    "voice_latency session_id={session_id} polish_level={} begin_to_audio_ready_us={} begin_to_first_text_us={} finish_to_final_us={} finish_to_receipt_us={} origin={} finish_to_selected_us={} finish_to_inject_us={}{}{capture}",
+                    polish_level.as_u8(),
+                    started_at.duration_since(begin_submitted_at).as_micros(),
+                    first_text_at.duration_since(begin_submitted_at).as_micros(),
+                    final_received_at.duration_since(finish).as_micros(),
+                    receipt_at.duration_since(finish).as_micros(),
+                    provenance.text_origin,
+                    selected_at.duration_since(finish).as_micros(),
+                    inject_at.duration_since(finish).as_micros(),
+                    outcome.submission_observed_at.map(|at| format!(
+                        " finish_to_submit_observed_us={}", at.duration_since(finish).as_micros()
+                    )).unwrap_or_default(),
+                );
+            }
+        }
     }
     match receipt.restoration {
         RestorationState::NotNeeded | RestorationState::Restored => {}
@@ -563,7 +606,7 @@ mod tests {
     #[test]
     fn fast_direct_delivery_preserves_frozen_asr_text_and_origin() {
         let transcript = FrozenTranscript::new("  原话\r\n第二行  ".to_string()).unwrap();
-        let (text, provenance) = asr_direct_delivery(&transcript);
+        let (text, provenance) = asr_direct_delivery(transcript);
         assert_eq!(text, "  原话\r\n第二行  ");
         assert_eq!(
             provenance.text_origin,

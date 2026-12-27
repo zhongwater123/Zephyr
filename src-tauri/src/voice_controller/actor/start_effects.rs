@@ -25,6 +25,13 @@ impl VoiceSessionActor {
                     );
                 }
                 Effect::StopAudio { session_id } => {
+                    if let Some(session) = self
+                        .resources
+                        .as_ref()
+                        .filter(|s| s.session_id == session_id)
+                    {
+                        session.audio_queue.close_input();
+                    }
                     let audio = self.audio.clone();
                     let events = self.events.clone();
                     tauri::async_runtime::spawn(async move {
@@ -72,7 +79,12 @@ impl VoiceSessionActor {
                 let audio_queue = prepared.audio_queue.clone();
                 let transcript_events = prepared.transcript_events.clone();
                 let (state_tx, state_rx) = watch::channel(VoiceState::Recording);
-                let resources = self.activate_prepared(prepared, state_tx, self.events.clone());
+                let resources = self.activate_prepared(
+                    prepared,
+                    starting.submitted_at,
+                    state_tx,
+                    self.events.clone(),
+                );
                 let observer = VoiceSessionObserver::new(
                     session_id,
                     attempt_id,
@@ -89,12 +101,13 @@ impl VoiceSessionActor {
                     session_id,
                     self.services.incidents.sink(),
                 );
-                crate::streaming_pipeline::spawn_audio_overflow_watcher(
+                tauri::async_runtime::spawn(workflow::watch_recording(
                     self.events.clone(),
-                    audio_queue,
                     session_id,
-                );
-                self.schedule_deadline(session_id, deadline);
+                    audio_queue,
+                    deadline,
+                    Duration::from_secs(MAX_RECORDING_SECS),
+                ));
                 let behavior = self
                     .runtime
                     .current
@@ -102,6 +115,7 @@ impl VoiceSessionActor {
                     .map(|current| current.activation.behavior);
                 let effects = reducer::start_succeeded(&mut self.runtime, session_id);
                 if self.runtime.phase == VoicePhase::Recording {
+                    self.executor.clone().warm_up();
                     if let Some(behavior) = behavior {
                         presenter.show_recording(session_id, behavior);
                     }
@@ -127,6 +141,7 @@ impl VoiceSessionActor {
     pub(super) fn activate_prepared(
         &self,
         prepared: PreparedSession,
+        begin_submitted_at: Instant,
         state_tx: watch::Sender<VoiceState>,
         events: VoiceInternalEventSink,
     ) -> SessionResources {
@@ -162,6 +177,8 @@ impl VoiceSessionActor {
         });
         SessionResources {
             session_id,
+            begin_submitted_at,
+            finish_submitted_at: None,
             attempt_id,
             provider_task,
             provider_result,

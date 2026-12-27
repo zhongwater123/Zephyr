@@ -1,8 +1,8 @@
 use super::audio_actor::AudioSessionHandle;
 use super::contract::{
-    wait_for_recording_deadline, ActorMessage, FinalizationJob, FinalizeOutcome,
-    PendingDeliveryJob, PendingDeliveryOutcome, StartOutcome, VoiceCommand, VoiceInternalEvent,
-    VoiceInternalEventSink, VoiceSessionObserver, VoiceStatusSnapshot,
+    ActorMessage, FinalizationJob, FinalizeOutcome, PendingDeliveryJob, PendingDeliveryOutcome,
+    StartOutcome, VoiceCommand, VoiceInternalEvent, VoiceInternalEventSink, VoiceSessionObserver,
+    VoiceStatusSnapshot,
 };
 use super::incident::IncidentAttemptGuard;
 use super::presenter::VoicePresenter;
@@ -33,7 +33,7 @@ use reducer::Effect;
 use runtime::{VoicePhase, VoiceRuntime};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -42,6 +42,7 @@ const ERROR_DISPLAY_MS: u64 = 1200;
 
 struct StartingResources {
     session_id: u64,
+    submitted_at: Instant,
     config: AppConfig,
     cancellation: Arc<SessionCancellation>,
     intent: crate::text_processing::ActivationIntent,
@@ -156,10 +157,21 @@ impl VoiceSessionActor {
         match command {
             VoiceCommand::Begin {
                 activation,
+                submitted_at,
                 response,
-            } => self.begin(activation, response, presenter),
-            VoiceCommand::Finish(activation_id) => {
+            } => self.begin(activation, submitted_at, response, presenter),
+            VoiceCommand::Finish {
+                activation_id,
+                submitted_at,
+            } => {
                 let effects = reducer::finish(&mut self.runtime, &activation_id);
+                if let Some(session) = &mut self.resources {
+                    if effects.contains(&Effect::StopAudio {
+                        session_id: session.session_id,
+                    }) {
+                        session.finish_submitted_at = Some(submitted_at);
+                    }
+                }
                 self.execute_effects(effects, presenter);
             }
             VoiceCommand::Cancel {
@@ -271,6 +283,7 @@ impl VoiceSessionActor {
     fn begin(
         &mut self,
         activation: VoiceActivation,
+        submitted_at: Instant,
         response: oneshot::Sender<BeginDecision>,
         presenter: &VoicePresenter,
     ) {
@@ -309,6 +322,7 @@ impl VoiceSessionActor {
         let cancellation = Arc::new(SessionCancellation::default());
         self.starting = Some(StartingResources {
             session_id,
+            submitted_at,
             config,
             cancellation,
             intent,

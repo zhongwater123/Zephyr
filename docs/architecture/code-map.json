@@ -176,7 +176,9 @@
       "source": [
         "src/styles.css",
         "src/styles-v2.css",
-        "src/ZephyrAsciiField.tsx"
+        "src/ZephyrAsciiField.tsx",
+        "src/zephyrLogoSurface.ts",
+        "src/ZephyrAsciiField.test.tsx"
       ],
       "docs": [
         "docs/architecture/c4-components-frontend.md",
@@ -186,14 +188,14 @@
         "docs/architecture/adr/0007-architecture-docs-as-code.md"
       ],
       "changeTriggers": [
-        "共享样式、视觉 bundle、Three.js 懒加载或主界面表现边界变化"
+        "共享样式、ASCII 标志的按需加载或主界面表现边界变化"
       ],
       "owner": "frontend-maintainers",
       "status": "active",
       "dependsOn": [],
       "publicContracts": [
         "Shared application CSS class contract",
-        "Lazy ZephyrAsciiField Three.js bundle"
+        "Lazy ZephyrAsciiField with static ASCII fallback"
       ]
     },
     {

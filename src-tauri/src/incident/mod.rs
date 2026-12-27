@@ -19,10 +19,13 @@ use std::time::{Duration, Instant};
 const CONTROL_QUEUE_CAPACITY: usize = 64;
 const AUDIO_QUEUE_CAPACITY: usize = 64;
 const AUDIO_GAP_QUEUE_CAPACITY: usize = 64;
+const ACTIVE_MAINTENANCE: Duration = Duration::from_secs(1);
+const IDLE_MAINTENANCE: Duration = Duration::from_secs(60);
 
 pub trait IncidentSink: Send + Sync {
     fn try_emit(&self, event: IncidentEvent) -> EmitOutcome;
     fn health_snapshot(&self) -> IncidentHealth;
+    fn request_maintenance(&self) {}
     fn shutdown(&self, _timeout: Duration) {}
 }
 
@@ -40,6 +43,7 @@ impl IncidentSink for NoopIncidentSink {
 
 struct HealthState {
     available: AtomicBool,
+    maintenance_requested: AtomicBool,
     degraded: AtomicBool,
     control_dropped: AtomicU64,
     audio_dropped: AtomicU64,
@@ -101,6 +105,16 @@ fn drain_audio_queue(
     drained
 }
 
+fn idle_interval(now_ms: i64, next_expiry_ms: Option<i64>) -> Duration {
+    // Expiration is strict (< now). Bound the sleep even with no deadlines
+    // so clock changes and external disk usage are eventually observed.
+    let Some(expiry) = next_expiry_ms else {
+        return IDLE_MAINTENANCE;
+    };
+    let delay_ms = expiry.saturating_sub(now_ms).saturating_add(1).max(0);
+    Duration::from_millis(delay_ms as u64).clamp(ACTIVE_MAINTENANCE, IDLE_MAINTENANCE)
+}
+
 fn run_writer(
     connection: rusqlite::Connection,
     paths: IncidentPaths,
@@ -115,6 +129,7 @@ fn run_writer(
         health.fail(error);
     }
     let mut last_maintenance = Instant::now();
+    let mut interval = ACTIVE_MAINTENANCE;
     loop {
         if let Ok(done) = shutdown_rx.try_recv() {
             while let Some(event) = control_queue.pop() {
@@ -145,15 +160,30 @@ fn run_writer(
         processed |= drain_audio_gap_queue(&mut writer, health, &audio_gap_queue);
         processed |= drain_audio_queue(&mut writer, health, &audio_queue);
 
-        if last_maintenance.elapsed() >= Duration::from_secs(1) {
-            match writer.maintenance() {
-                Ok(degraded) => health.degraded.store(degraded, Ordering::Relaxed),
-                Err(error) => health.fail(error),
-            }
+        if health.maintenance_requested.swap(false, Ordering::Relaxed) || processed {
+            interval = ACTIVE_MAINTENANCE;
+        }
+        if last_maintenance.elapsed() >= interval {
+            interval = match writer.maintenance() {
+                Ok((degraded, next_expiry)) => {
+                    health.degraded.store(degraded, Ordering::Relaxed);
+                    if degraded {
+                        ACTIVE_MAINTENANCE
+                    } else {
+                        idle_interval(schema::utc_ms(), next_expiry)
+                    }
+                }
+                Err(error) => {
+                    health.fail(error);
+                    ACTIVE_MAINTENANCE
+                }
+            };
             last_maintenance = Instant::now();
+            // Check all queues again after I/O, before attempting to park.
+            continue;
         }
         if !processed {
-            std::thread::park_timeout(Duration::from_millis(50));
+            std::thread::park_timeout(interval.saturating_sub(last_maintenance.elapsed()));
         }
     }
 }
@@ -176,6 +206,7 @@ impl AsyncIncidentVault {
         let (shutdown_tx, shutdown_rx) = mpsc::sync_channel::<mpsc::SyncSender<()>>(1);
         let health = Arc::new(HealthState {
             available: AtomicBool::new(true),
+            maintenance_requested: AtomicBool::new(false),
             degraded: AtomicBool::new(false),
             control_dropped: AtomicU64::new(0),
             audio_dropped: AtomicU64::new(0),
@@ -215,6 +246,14 @@ impl AsyncIncidentVault {
             health,
             worker_thread,
         }))
+    }
+}
+
+impl Drop for AsyncIncidentVault {
+    fn drop(&mut self) {
+        // The detached worker must also exit when the last owner disappears
+        // without an explicit application shutdown. Never wait here.
+        self.shutdown(Duration::ZERO);
     }
 }
 
@@ -258,6 +297,13 @@ impl IncidentSink for AsyncIncidentVault {
 
     fn health_snapshot(&self) -> IncidentHealth {
         self.health.snapshot()
+    }
+
+    fn request_maintenance(&self) {
+        self.health
+            .maintenance_requested
+            .store(true, Ordering::Relaxed);
+        self.worker_thread.unpark();
     }
 
     fn shutdown(&self, timeout: Duration) {
@@ -317,11 +363,15 @@ impl IncidentService {
     }
 
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<(), String> {
-        self.with_database(|connection, _| query::set_pinned(connection, id, pinned))
+        self.with_database(|connection, _| query::set_pinned(connection, id, pinned))?;
+        self.sink.request_maintenance();
+        Ok(())
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
-        self.with_database(|connection, paths| query::delete(connection, paths, id))
+        let result = self.with_database(|connection, paths| query::delete(connection, paths, id));
+        self.sink.request_maintenance();
+        result
     }
 
     pub fn audio_wav(&self, id: &str) -> Result<Vec<u8>, String> {
@@ -442,6 +492,128 @@ mod tests {
                 policy: policy(content_enabled),
             })
             .unwrap();
+    }
+
+    #[test]
+    fn idle_wait_is_bounded_by_the_next_strict_expiration() {
+        use super::{idle_interval, ACTIVE_MAINTENANCE, IDLE_MAINTENANCE};
+        use std::time::Duration;
+        assert_eq!(idle_interval(1000, None), IDLE_MAINTENANCE);
+        assert_eq!(
+            idle_interval(1000, Some(10_000)),
+            Duration::from_millis(9001)
+        );
+        assert_eq!(idle_interval(1000, Some(1000)), ACTIVE_MAINTENANCE);
+        assert_eq!(idle_interval(1000, Some(i64::MIN)), ACTIVE_MAINTENANCE);
+        assert_eq!(idle_interval(1000, Some(i64::MAX)), IDLE_MAINTENANCE);
+    }
+
+    #[test]
+    fn maintenance_tracks_attempt_and_rollup_deadlines_but_ignores_pins() {
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(&temp);
+        let db = open_database(&paths).unwrap();
+        let mut writer = VaultWriter::new(open_database(&paths).unwrap(), paths);
+        assert_eq!(writer.maintenance().unwrap(), (false, None));
+        start(&mut writer, "earlier", false);
+        let deadline = super::schema::utc_ms() + 60_000;
+        db.execute(
+            "UPDATE voice_attempts SET expires_at_utc_ms=?1 WHERE attempt_id='earlier'",
+            [deadline],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO daily_metric_rollups(metric_date,metric_name,dimension_key,expires_at_utc_ms)
+             VALUES('today','test','ok',?1)",
+            [deadline + 5000],
+        ).unwrap();
+        assert_eq!(writer.maintenance().unwrap(), (false, Some(deadline)));
+        super::query::set_pinned(&db, "earlier", true).unwrap();
+        assert_eq!(
+            writer.maintenance().unwrap(),
+            (false, Some(deadline + 5000))
+        );
+        db.execute("UPDATE daily_metric_rollups SET expires_at_utc_ms=0", [])
+            .unwrap();
+        assert_eq!(writer.maintenance().unwrap(), (false, None));
+        db.execute("UPDATE voice_attempts SET storage_limit_mb=0", [])
+            .unwrap();
+        assert_eq!(writer.maintenance().unwrap(), (true, None));
+    }
+
+    #[test]
+    fn event_sequence_continues_after_writer_restart_without_crossing_attempts() {
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(&temp);
+        let stage = |id: &str| IncidentEvent::StageChanged {
+            attempt_id: id.into(),
+            stage: Stage::Asr,
+            outcome: StageOutcome::Running,
+            reason_code: None,
+            monotonic_us: 42,
+        };
+        for _ in 0..2 {
+            let mut writer = VaultWriter::new(open_database(&paths).unwrap(), paths.clone());
+            writer.process(stage("one")).unwrap();
+            writer.process(stage("two")).unwrap();
+            writer.process(stage("one")).unwrap();
+        }
+        let db = open_database(&paths).unwrap();
+        let rows = db
+            .prepare("SELECT sequence_number FROM incident_events ORDER BY event_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, [1, 1, 2, 3, 2, 4]);
+    }
+
+    #[test]
+    fn unpin_wakes_idle_maintenance_and_last_owner_releases_worker() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        fn wait_for(condition: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !condition() {
+                assert!(Instant::now() < deadline, "writer did not wake");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(&temp);
+        let db = open_database(&paths).unwrap();
+        let mut writer = VaultWriter::new(open_database(&paths).unwrap(), paths.clone());
+        start(&mut writer, "expired", false);
+        start(&mut writer, "pinned", false);
+        drop(writer);
+        db.execute(
+            "UPDATE voice_attempts SET terminal_outcome='failed', expires_at_utc_ms=1",
+            [],
+        )
+        .unwrap();
+        super::query::set_pinned(&db, "pinned", true).unwrap();
+        let count = || {
+            db.query_row("SELECT COUNT(*) FROM voice_attempts", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let vault = AsyncIncidentVault::start(paths.clone()).unwrap();
+        let health = vault.health.clone();
+        let service = super::IncidentService {
+            sink: vault,
+            paths: Some(paths),
+        };
+        wait_for(|| count() == 1);
+        assert!(service.get("pinned").is_ok());
+        service.set_pinned("pinned", false).unwrap();
+        wait_for(|| count() == 0);
+        assert!(health.available.load(Ordering::Acquire));
+        drop(service);
+        wait_for(|| !health.available.load(Ordering::Acquire));
+        assert!(health.snapshot().last_error.is_none());
     }
 
     #[test]
@@ -616,6 +788,13 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let paths = test_paths(&temp);
         let connection = open_database(&paths).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_redundant_seal BEFORE INSERT ON recovery_artifacts
+                 WHEN NEW.artifact_kind = 'audio_pcm'
+                 BEGIN SELECT RAISE(ABORT, 'discarded audio should not be indexed'); END;",
+            )
+            .unwrap();
         let mut writer = VaultWriter::new(connection, paths.clone());
         start(&mut writer, "success", true);
         writer
@@ -655,6 +834,39 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
     }
+
+    #[test]
+    fn failed_rollup_releases_capture_policy_before_late_content() {
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(&temp);
+        let db = open_database(&paths).unwrap();
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_rollup BEFORE INSERT ON daily_metric_rollups
+             BEGIN SELECT RAISE(ABORT, 'rollup failed'); END;",
+        )
+        .unwrap();
+        let mut writer = VaultWriter::new(db, paths.clone());
+        start(&mut writer, "done", true);
+        let error = writer
+            .process(IncidentEvent::AttemptEnded {
+                attempt_id: "done".into(),
+                outcome: TerminalOutcome::Succeeded,
+                history_committed: true,
+                discard_recovery_material: true,
+                ended_at_utc_ms: 2000,
+            })
+            .unwrap_err();
+        assert!(error.contains("rollup failed"));
+        writer
+            .process(IncidentEvent::FinalTranscript {
+                attempt_id: "done".into(),
+                text: "late".into(),
+                monotonic_us: 42,
+            })
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&paths.artifacts).unwrap().count(), 0);
+    }
+
     #[test]
     fn dual_queues_preserve_attempt_start_and_end_around_audio() {
         let temp = TempDir::new().unwrap();
@@ -729,6 +941,7 @@ mod tests {
             audio_gap_queue: audio_gap_queue.clone(),
             health: Arc::new(HealthState {
                 available: AtomicBool::new(true),
+                maintenance_requested: AtomicBool::new(false),
                 degraded: AtomicBool::new(false),
                 control_dropped: AtomicU64::new(0),
                 audio_dropped: AtomicU64::new(0),

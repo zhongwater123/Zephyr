@@ -191,6 +191,7 @@ pub struct TranscriptUtterance {
     pub text: String,
     pub start_time: Option<u32>,
     pub end_time: Option<u32>,
+    #[serde(default)]
     pub definite: bool,
 }
 
@@ -201,6 +202,10 @@ pub struct AsrSessionHints {
     pub app_context: Option<String>,
 }
 
+// Session-scoped and lazy. A cancelled start never needs to read the database.
+pub type AsrHintFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<AsrSessionHints>> + Send>>;
+
 #[async_trait]
 pub trait StreamingTranscriptionProvider: Send + Sync {
     async fn transcribe_stream(
@@ -209,7 +214,7 @@ pub trait StreamingTranscriptionProvider: Send + Sync {
         chunks: Receiver<AudioChunk>,
         events: watch::Sender<Option<TranscriptEvent>>,
         session_id: u64,
-        hints: Option<AsrSessionHints>,
+        hints: Option<AsrHintFuture>,
     ) -> Result<String, ProviderError>;
 }
 
@@ -226,7 +231,7 @@ impl StreamingTranscriptionProvider for MockProvider {
         mut chunks: Receiver<AudioChunk>,
         events: watch::Sender<Option<TranscriptEvent>>,
         session_id: u64,
-        _hints: Option<AsrSessionHints>,
+        _hints: Option<AsrHintFuture>,
     ) -> Result<String, ProviderError> {
         let mut non_empty_chunks = 0usize;
         let mut provider_event_sequence = 0u64;
@@ -304,7 +309,7 @@ impl StreamingTranscriptionProvider for UnavailableProvider {
         _chunks: Receiver<AudioChunk>,
         _events: watch::Sender<Option<TranscriptEvent>>,
         _session_id: u64,
-        _hints: Option<AsrSessionHints>,
+        _hints: Option<AsrHintFuture>,
     ) -> Result<String, ProviderError> {
         Err(ProviderError::InvalidConfiguration(self.message.clone()))
     }

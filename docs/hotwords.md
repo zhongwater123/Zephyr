@@ -25,7 +25,7 @@ The company-internal build reads the deployment-provisioned shared DeepSeek cred
 
 Automatic organization is disabled by default.
 
-When enabled, the app can organize hotwords after every 20 new successful history records.
+After a successful history write, an enabled agent checks in the background for a batch of 20 eligible records. Direct ASR text and ASR fallback text are eligible. Model-polished text is excluded. The voice session can finish while the check runs. If the user disables automatic organization, changes the configured endpoint or revokes its authorization during the check, the pending check skips organization.
 
 Users can also trigger organization manually with the "整理热词" button.
 
