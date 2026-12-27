@@ -5,19 +5,26 @@ use std::time::Instant;
 pub struct TranscriptPreviewState {
     latest_text: String,
     confirmed_chars: usize,
+    first_text_at: Option<Instant>,
     last_event_at: Option<Instant>,
 }
 
 impl TranscriptPreviewState {
     pub fn apply_event(&mut self, event: &TranscriptEvent) -> String {
+        let now = Instant::now();
         if !event.text.trim().is_empty() {
-            self.latest_text = event.text.clone();
+            self.first_text_at.get_or_insert(now);
+            self.latest_text.clone_from(&event.text);
         }
         if let Some(confirmed_chars) = confirmed_chars_from_utterances(&event.utterances) {
             self.confirmed_chars = confirmed_chars;
         }
-        self.last_event_at = Some(Instant::now());
+        self.last_event_at = Some(now);
         self.latest_text.clone()
+    }
+
+    pub fn first_text_at(&self) -> Option<Instant> {
+        self.first_text_at
     }
 
     pub fn rendered_text(&self) -> String {
@@ -68,6 +75,18 @@ mod tests {
             end_time: None,
             definite,
         }
+    }
+
+    #[test]
+    fn first_text_time_skips_blank_events_and_is_not_reset_by_corrections() {
+        let mut state = TranscriptPreviewState::default();
+        state.apply_event(&event("  ", vec![]));
+        assert_eq!(state.first_text_at(), None);
+        state.apply_event(&event("first", vec![]));
+        let first = state.first_text_at().unwrap();
+        assert_eq!(Some(first), state.last_event_at());
+        state.apply_event(&event("corrected", vec![]));
+        assert_eq!(state.first_text_at(), Some(first));
     }
 
     #[test]

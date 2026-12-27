@@ -1,6 +1,13 @@
 .preinput-root,
 .preinput-body {
+  margin: 0;
   background: transparent;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+.preinput-body * {
+  box-sizing: border-box;
 }
 
 .preinput-body {

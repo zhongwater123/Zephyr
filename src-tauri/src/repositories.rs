@@ -43,6 +43,11 @@ pub trait CredentialStore: Send + Sync {
     fn load_api_key(&self) -> Result<Option<String>, ConfigError>;
     fn load_app_key(&self) -> Result<Option<String>, ConfigError>;
     fn load_access_key(&self) -> Result<Option<String>, ConfigError>;
+    // May only consult in-process deployment settings. The system store
+    // fallback below may block and must run off an async worker.
+    fn deployed_deepseek_api_key(&self) -> Option<String> {
+        None
+    }
     fn load_deepseek_api_key(&self) -> Result<Option<String>, ConfigError>;
     fn update_transactionally(
         &self,
@@ -92,8 +97,12 @@ impl CredentialStore for SystemCredentialStore {
         config::load_access_key()
     }
 
+    fn deployed_deepseek_api_key(&self) -> Option<String> {
+        deployment_deepseek_api_key()
+    }
+
     fn load_deepseek_api_key(&self) -> Result<Option<String>, ConfigError> {
-        match deployment_deepseek_api_key() {
+        match self.deployed_deepseek_api_key() {
             Some(api_key) => Ok(Some(api_key)),
             None => config::load_deepseek_api_key(),
         }
@@ -112,14 +121,13 @@ impl CredentialStore for SystemCredentialStore {
 }
 
 pub trait HistoryRepository: Send + Sync {
-    #[allow(dead_code)]
-    fn insert(&self, text: &str, context: &AppContext) -> Result<HistoryItem, HistoryError>;
+    fn release_idle_writer(&self);
     fn insert_with_provenance(
         &self,
         text: &str,
         context: &AppContext,
         provenance: &HistoryProvenance,
-    ) -> Result<HistoryItem, HistoryError>;
+    ) -> Result<(), HistoryError>;
     fn list(
         &self,
         query: Option<String>,
@@ -133,11 +141,13 @@ pub trait HistoryRepository: Send + Sync {
 }
 
 #[derive(Debug, Default)]
-pub struct SqliteStore;
+pub struct SqliteStore {
+    writer: history::HistoryWriter,
+}
 
 impl HistoryRepository for SqliteStore {
-    fn insert(&self, text: &str, context: &AppContext) -> Result<HistoryItem, HistoryError> {
-        history::insert_transcript(text, context)
+    fn release_idle_writer(&self) {
+        self.writer.release_idle();
     }
 
     fn insert_with_provenance(
@@ -145,8 +155,8 @@ impl HistoryRepository for SqliteStore {
         text: &str,
         context: &AppContext,
         provenance: &HistoryProvenance,
-    ) -> Result<HistoryItem, HistoryError> {
-        history::insert_transcript_with_provenance(text, context, provenance)
+    ) -> Result<(), HistoryError> {
+        self.writer.insert(text, context, provenance)
     }
 
     fn list(
@@ -159,14 +169,17 @@ impl HistoryRepository for SqliteStore {
     }
 
     fn update(&self, id: &str, text: &str) -> Result<(), HistoryError> {
+        self.writer.release_idle();
         history::update_history(id, text)
     }
 
     fn delete(&self, id: &str) -> Result<(), HistoryError> {
+        self.writer.release_idle();
         history::delete_history(id)
     }
 
     fn clear(&self) -> Result<(), HistoryError> {
+        self.writer.release_idle();
         history::clear_history()
     }
 

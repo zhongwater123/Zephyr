@@ -22,14 +22,12 @@
     "@preact/signals": "^2.0.4",
     "@tauri-apps/api": "^2.8.0",
     "@tauri-apps/plugin-dialog": "^2.7.2",
-    "preact": "^10.27.2",
-    "three": "^0.185.1"
+    "preact": "^10.27.2"
   },
   "devDependencies": {
     "@preact/preset-vite": "^2.10.2",
     "@tauri-apps/cli": "^2.8.4",
     "@testing-library/preact": "^3.2.4",
-    "@types/three": "^0.185.4",
     "ajv": "^8.20.0",
     "happy-dom": "^20.11.6",
     "mermaid": "^11.17.0",

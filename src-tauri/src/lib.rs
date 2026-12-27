@@ -200,6 +200,9 @@ pub fn run() {
             if let Some(voice) = app_handle.try_state::<voice_controller::VoiceSessionHandle>() {
                 tauri::async_runtime::block_on(voice.shutdown());
             }
+            if let Some(services) = app_handle.try_state::<services::AppServices>() {
+                services.history.release_idle_writer();
+            }
             if let Some(manager) = app_handle.try_state::<Arc<shortcut_manager::ShortcutManager>>()
             {
                 manager.shutdown();

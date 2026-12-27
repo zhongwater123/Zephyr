@@ -174,13 +174,24 @@ pub fn capture_clipboard(owner: &ClipboardOwner, transaction_id: Uuid) -> Result
     })
 }
 
+fn capture_is_current(captured: u32, current: u32) -> bool {
+    current != 0 && current == captured
+}
+
+pub enum Publication {
+    ClipboardChanged,
+    TargetChanged(String),
+    Written(u32, [u8; 32]),
+}
+
 pub fn write_payload(
     owner: &ClipboardOwner,
-    transaction_id: Uuid,
+    capture: &Snapshot,
+    target: &TargetIdentity,
     text: &str,
-) -> Result<(u32, [u8; 32]), String> {
+) -> Result<Publication, String> {
     let payload_sha256: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-    let marker = marker_bytes(transaction_id, &payload_sha256);
+    let marker = marker_bytes(capture.transaction_id, &payload_sha256);
     let marker_format = register_format(MARKER_FORMAT_NAME)?;
     let mut utf16 = text.encode_utf16().collect::<Vec<_>>();
     utf16.push(0);
@@ -188,11 +199,24 @@ pub fn write_payload(
         unsafe { std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), utf16.len() * 2) };
     {
         let _guard = open_clipboard(owner)?;
+        // Encryption and disk flush happen with the clipboard unlocked.
+        // Recheck under the same guard that protects the first mutation.
+        if !capture_is_current(capture.captured_sequence, unsafe {
+            GetClipboardSequenceNumber()
+        }) {
+            return Ok(Publication::ClipboardChanged);
+        }
+        if let Err(message) = verify_target(target) {
+            return Ok(Publication::TargetChanged(message));
+        }
         unsafe { EmptyClipboard() }.map_err(|error| format!("EmptyClipboard failed: {error}"))?;
         set_global_data(marker_format, &marker)?;
         set_global_data(FORMAT_UNICODETEXT, unicode_bytes)?;
     }
-    Ok((unsafe { GetClipboardSequenceNumber() }, payload_sha256))
+    Ok(Publication::Written(
+        unsafe { GetClipboardSequenceNumber() },
+        payload_sha256,
+    ))
 }
 
 pub fn restore_clipboard_if_current(
@@ -508,6 +532,14 @@ fn marker_bytes(transaction_id: Uuid, payload_sha256: &[u8; 32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_requires_the_same_known_clipboard_sequence() {
+        assert!(capture_is_current(123, 123));
+        assert!(!capture_is_current(123, 124));
+        assert!(!capture_is_current(123, 0));
+        assert!(!capture_is_current(0, 0));
+    }
 
     #[test]
     fn known_and_registered_hglobal_candidates_are_attempted() {

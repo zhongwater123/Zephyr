@@ -38,9 +38,13 @@ pub struct VoiceStatusSnapshot {
 pub(super) enum VoiceCommand {
     Begin {
         activation: VoiceActivation,
+        submitted_at: Instant,
         response: oneshot::Sender<BeginDecision>,
     },
-    Finish(ActivationId),
+    Finish {
+        activation_id: ActivationId,
+        submitted_at: Instant,
+    },
     Cancel {
         activation_id: ActivationId,
         reason: VoiceCancelReason,
@@ -119,12 +123,6 @@ impl VoiceInternalEventSink {
         tx.send(ActorMessage::Internal(event)).await.is_ok()
     }
 
-    pub(crate) async fn report_audio_overflow(&self, session_id: u64) {
-        let _ = self
-            .send(VoiceInternalEvent::AudioOverflow { session_id })
-            .await;
-    }
-
     pub(super) async fn report_provider_finished(
         &self,
         session_id: u64,
@@ -132,12 +130,6 @@ impl VoiceInternalEventSink {
     ) {
         let _ = self
             .send(VoiceInternalEvent::ProviderFinished { session_id, result })
-            .await;
-    }
-
-    pub(super) async fn report_deadline(&self, session_id: u64) {
-        let _ = self
-            .send(VoiceInternalEvent::DeadlineReached { session_id })
             .await;
     }
 }
@@ -282,17 +274,6 @@ impl PendingDeliveryOutcome {
         match self {
             Self::Delivered { lease } | Self::Retained { lease, .. } => lease.id(),
         }
-    }
-}
-
-pub(super) async fn wait_for_recording_deadline(
-    cancellation: Arc<SessionCancellation>,
-    duration: Duration,
-) -> bool {
-    tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => false,
-        _ = tokio::time::sleep(duration) => true,
     }
 }
 

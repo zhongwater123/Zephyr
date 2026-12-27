@@ -6,9 +6,9 @@ pub(crate) mod presenter;
 mod resources;
 mod workflow;
 
+pub(crate) use contract::VoiceSessionObserver;
 #[allow(unused_imports)]
 pub use contract::{VoiceAvailability, VoiceStatusSnapshot};
-pub(crate) use contract::{VoiceInternalEventSink, VoiceSessionObserver};
 pub use resources::SessionMetrics;
 
 use crate::inject::DeliveryExecutor;
@@ -20,7 +20,7 @@ use crate::voice_trigger::{
     VoiceTriggerPort,
 };
 use actor::build_actor;
-use contract::{ActorMessage, VoiceCommand};
+use contract::{ActorMessage, VoiceCommand, VoiceInternalEventSink};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::AppHandle;
@@ -159,13 +159,17 @@ impl VoiceTriggerPort for VoiceSessionHandle {
         let (response, result) = oneshot::channel();
         self.submit(VoiceCommand::Begin {
             activation,
+            submitted_at: std::time::Instant::now(),
             response,
         })?;
         Ok(BeginReceipt::new(result))
     }
 
     fn finish(&self, activation_id: ActivationId) -> Result<(), VoiceTriggerError> {
-        self.submit(VoiceCommand::Finish(activation_id))
+        self.submit(VoiceCommand::Finish {
+            activation_id,
+            submitted_at: std::time::Instant::now(),
+        })
     }
 
     fn cancel(

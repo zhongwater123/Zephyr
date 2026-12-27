@@ -7,14 +7,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 
-pub fn list(
-    connection: &Connection,
-    paths: &IncidentPaths,
-    limit: u32,
-    offset: u32,
-) -> Result<Vec<IncidentItem>, String> {
-    let mut statement = connection.prepare(
-        "SELECT a.attempt_id,a.started_at_utc_ms,COALESCE(a.terminal_outcome,'interrupted'),
+const INCIDENT_SELECT: &str = "SELECT a.attempt_id,a.started_at_utc_ms,COALESCE(a.terminal_outcome,'interrupted'),
           COALESCE(f.stage_name,'runtime'),COALESCE(f.reason_code,'interrupted'),
           COALESCE(f.localized_message,'上次运行未正常结束'),COALESCE(f.recoverability,'none'),
           a.pinned,a.expires_at_utc_ms,a.target_app_name,
@@ -28,36 +21,60 @@ pub fn list(
          LEFT JOIN incident_findings f ON f.finding_id=(
            SELECT MAX(f2.finding_id) FROM incident_findings f2 WHERE f2.attempt_id=a.attempt_id
          )
-         WHERE a.terminal_outcome IS NOT NULL AND (a.terminal_outcome <> 'succeeded' OR f.finding_id IS NOT NULL)
-         ORDER BY a.pinned DESC,a.started_at_utc_ms DESC LIMIT ?1 OFFSET ?2"
-    ).map_err(|error| error.to_string())?;
+         WHERE a.terminal_outcome IS NOT NULL AND (a.terminal_outcome <> 'succeeded' OR f.finding_id IS NOT NULL)";
+
+fn incident_item(
+    row: &rusqlite::Row<'_>,
+    paths: &IncidentPaths,
+    report: Option<&ReportOptions>,
+) -> rusqlite::Result<IncidentItem> {
+    // A metadata-only export never needs to open recovery files.
+    let (partial_text, final_text) = if report.is_none_or(|options| options.include_text) {
+        (
+            verified_text(paths, row.get(10)?, row.get(11)?),
+            verified_text(paths, row.get(12)?, row.get(13)?),
+        )
+    } else {
+        (None, None)
+    };
+    let audio_available = report.is_none_or(|options| options.include_audio)
+        && row
+            .get::<_, Option<String>>(14)?
+            .and_then(|name| artifact_path(paths, &name).ok())
+            .is_some_and(|path| path.is_file());
+    Ok(IncidentItem {
+        id: row.get(0)?,
+        created_at_utc_ms: row.get(1)?,
+        terminal_outcome: row.get(2)?,
+        failure_stage: row.get(3)?,
+        failure_code: row.get(4)?,
+        failure_message: row.get(5)?,
+        recoverability: row.get(6)?,
+        partial_text,
+        final_text,
+        audio_available,
+        audio_completeness: row.get(15)?,
+        pinned: row.get::<_, i64>(7)? != 0,
+        expires_at_utc_ms: row.get(8)?,
+        target_app: row.get(9)?,
+    })
+}
+
+pub fn list(
+    connection: &Connection,
+    paths: &IncidentPaths,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<IncidentItem>, String> {
+    let sql = format!(
+        "{INCIDENT_SELECT} ORDER BY a.pinned DESC,a.started_at_utc_ms DESC LIMIT ?1 OFFSET ?2"
+    );
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|error| error.to_string())?;
     let rows = statement
         .query_map(params![limit.min(200), offset], |row| {
-            let partial_path: Option<String> = row.get(10)?;
-            let partial_sha256: Option<String> = row.get(11)?;
-            let final_path: Option<String> = row.get(12)?;
-            let final_sha256: Option<String> = row.get(13)?;
-            let audio_path: Option<String> = row.get(14)?;
-            Ok(IncidentItem {
-                id: row.get(0)?,
-                created_at_utc_ms: row.get(1)?,
-                terminal_outcome: row.get(2)?,
-                failure_stage: row.get(3)?,
-                failure_code: row.get(4)?,
-                failure_message: row.get(5)?,
-                recoverability: row.get(6)?,
-                partial_text: verified_text(paths, partial_path, partial_sha256),
-                final_text: verified_text(paths, final_path, final_sha256),
-                audio_available: audio_path
-                    .as_ref()
-                    .and_then(|name| artifact_path(paths, name).ok())
-                    .map(|path| path.is_file())
-                    .unwrap_or(false),
-                audio_completeness: row.get(15)?,
-                pinned: row.get::<_, i64>(7)? != 0,
-                expires_at_utc_ms: row.get(8)?,
-                target_app: row.get(9)?,
-            })
+            incident_item(row, paths, None)
         })
         .map_err(|error| error.to_string())?;
     rows.collect::<Result<Vec<_>, _>>()
@@ -69,21 +86,25 @@ pub fn get(
     paths: &IncidentPaths,
     id: &str,
 ) -> Result<IncidentItem, String> {
-    let mut offset = 0u32;
-    loop {
-        let page = list(connection, paths, 200, offset)?;
-        if let Some(item) = page.iter().find(|item| item.id == id).cloned() {
-            return Ok(item);
-        }
-        if page.len() < 200 {
-            return Err("incident_not_found".to_string());
-        }
-        let next = offset.saturating_add(200);
-        if next == offset {
-            return Err("incident_not_found".to_string());
-        }
-        offset = next;
-    }
+    get_by_id(connection, paths, id, None)
+}
+
+fn get_by_id(
+    connection: &Connection,
+    paths: &IncidentPaths,
+    id: &str,
+    report: Option<&ReportOptions>,
+) -> Result<IncidentItem, String> {
+    connection
+        .query_row(
+            &format!("{INCIDENT_SELECT} AND a.attempt_id=?1"),
+            [id],
+            |row| incident_item(row, paths, report),
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => "incident_not_found".to_string(),
+            other => other.to_string(),
+        })
 }
 
 fn read_verified_artifact(
@@ -201,7 +222,7 @@ pub fn report(
     options: &ReportOptions,
     log_dir: Option<&std::path::Path>,
 ) -> Result<Vec<u8>, String> {
-    let incident = get(connection, paths, id)?;
+    let incident = get_by_id(connection, paths, id, Some(options))?;
     let log_excerpt = if options.include_log_excerpt {
         log_dir.and_then(read_redacted_log_excerpt)
     } else {
@@ -405,6 +426,53 @@ mod current_contract_tests {
     }
 
     #[test]
+    fn direct_lookup_shares_list_visibility_and_ignores_unrelated_material() {
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(&temp);
+        let connection = open_database(&paths).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO voice_attempts(
+                attempt_id,runtime_session_id,started_at_utc_ms,terminal_outcome,
+                content_enabled,retention_days,storage_limit_mb,success_rollup_days,
+                created_at_utc_ms,updated_at_utc_ms
+             ) VALUES ('active',1,1,NULL,0,7,512,30,1,1),
+                      ('clean',2,2,'succeeded',0,7,512,30,2,2),
+                      ('warn',3,3,'succeeded',0,7,512,30,3,3),
+                      ('failed',4,4,'failed',0,7,512,30,4,4);
+             INSERT INTO incident_findings(
+                attempt_id,stage_name,reason_code,severity,recoverability,
+                localized_message,created_at_utc_ms
+             ) VALUES ('warn','asr','first','warning','none','first',3),
+                      ('warn','history','last','warning','none','last',4);",
+            )
+            .unwrap();
+        let items = list(&connection, &paths, 20, 0).unwrap();
+        assert_eq!(items.len(), 2);
+        for item in items {
+            let detail = get(&connection, &paths, &item.id).unwrap();
+            assert_eq!(json!(detail), json!(item));
+        }
+        for id in ["active", "clean", "missing"] {
+            assert_eq!(
+                get(&connection, &paths, id).unwrap_err(),
+                "incident_not_found"
+            );
+        }
+        // A malformed metadata row elsewhere would fail decoding a full page.
+        connection
+            .execute(
+                "UPDATE voice_attempts SET target_app_name=X'FF' WHERE attempt_id='failed'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            get(&connection, &paths, "warn").unwrap().failure_code,
+            "last"
+        );
+    }
+
+    #[test]
     fn report_lookup_is_not_limited_to_the_latest_two_hundred_incidents() {
         let temp = TempDir::new().unwrap();
         let paths = test_paths(&temp);
@@ -494,18 +562,17 @@ mod current_contract_tests {
             )
             .unwrap();
 
-        let zip = report(
-            &connection,
-            &paths,
-            "private",
-            &ReportOptions {
-                include_text: false,
-                include_audio: false,
-                include_log_excerpt: false,
-            },
-            None,
-        )
-        .unwrap();
+        let metadata_only = ReportOptions {
+            include_text: false,
+            include_audio: false,
+            include_log_excerpt: false,
+        };
+        let metadata = get_by_id(&connection, &paths, "private", Some(&metadata_only)).unwrap();
+        assert!(!metadata.audio_available);
+        assert!(metadata.partial_text.is_none());
+        assert!(get(&connection, &paths, "private").unwrap().audio_available);
+
+        let zip = report(&connection, &paths, "private", &metadata_only, None).unwrap();
         assert!(!zip
             .windows(b"private transcript".len())
             .any(|value| value == b"private transcript"));

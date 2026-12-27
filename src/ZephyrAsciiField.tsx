@@ -1,6 +1,6 @@
 import type { JSX } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import * as THREE from "three";
+import { createLogoSurface } from "./zephyrLogoSurface";
 import type { ShortcutTriggerMode } from "./domain";
 
 type ZephyrAsciiFieldProps = {
@@ -71,34 +71,6 @@ const glyphTokens = [
   "入",
 ];
 
-const vertexShader = `
-varying vec2 vUv;
-uniform float uTime;
-uniform float uEnableWaves;
-
-void main() {
-  vUv = uv;
-  vec3 transformed = position;
-  transformed.x += sin(uTime + position.y * 1.4) * 0.018 * uEnableWaves;
-  transformed.y += cos(uTime * 0.75 + position.x * 0.8) * 0.007 * uEnableWaves;
-  transformed.z += sin(uTime * 0.6 + position.x) * 0.014 * uEnableWaves;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);
-}
-`;
-
-const fragmentShader = `
-varying vec2 vUv;
-uniform float uTime;
-uniform sampler2D uTexture;
-
-void main() {
-  vec2 pos = vUv;
-  float ripple = sin(uTime + pos.y * 8.0) * 0.0003;
-  vec4 color = texture2D(uTexture, vec2(pos.x + ripple, pos.y));
-  gl_FragColor = color;
-}
-`;
-
 export function ZephyrAsciiField({ state, muted, shortcut, triggerMode }: ZephyrAsciiFieldProps) {
   const fieldRef = useRef<HTMLDivElement>(null);
   const logoRef = useRef<HTMLDivElement>(null);
@@ -108,38 +80,34 @@ export function ZephyrAsciiField({ state, muted, shortcut, triggerMode }: Zephyr
   const [glyphVersion, setGlyphVersion] = useState(0);
 
   const glyphs = useMemo(() => buildGlyphs(), []);
+  const glyphStyles = useMemo(() => glyphs.map((glyph) => glyphStyle(glyph, mouse)), [glyphs, mouse]);
   const tone = state.toLowerCase();
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      setGlyphVersion((version) => version + 1);
-    }, 720);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    const syncVisibility = () => {
+      if (document.visibilityState !== "visible") {
+        window.clearInterval(timer);
+        timer = undefined;
+      } else if (timer === undefined) {
+        timer = window.setInterval(() => setGlyphVersion((version) => version + 1), 720);
+      }
+    };
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+      window.clearInterval(timer);
+    };
   }, []);
 
   useEffect(() => {
     const container = logoRef.current;
     if (!container) return;
 
-    let disposed = false;
-    let renderer: ZephyrAsciiRenderer | null = null;
-
-    const setup = async () => {
-      renderer = new ZephyrAsciiRenderer(container);
-      await renderer.init();
-      if (disposed) {
-        renderer.dispose();
-        return;
-      }
-      renderer.start();
-    };
-
-    setup();
-
-    return () => {
-      disposed = true;
-      renderer?.dispose();
-    };
+    const renderer = new ZephyrAsciiRenderer(container);
+    renderer.start();
+    return () => renderer.dispose();
   }, []);
 
   function handlePointerMove(event: JSX.TargetedPointerEvent<HTMLDivElement>) {
@@ -170,7 +138,7 @@ export function ZephyrAsciiField({ state, muted, shortcut, triggerMode }: Zephyr
     >
       <div className="glyph-field" aria-hidden="true">
         {glyphs.map((glyph) => (
-          <span key={glyph.id} className="glyph" style={glyphStyle(glyph, mouse)}>
+          <span key={glyph.id} className="glyph" style={glyphStyles[glyph.id]}>
             {glyphText(glyph, glyphVersion)}
           </span>
         ))}
@@ -238,11 +206,8 @@ function glyphText(glyph: Glyph, version: number) {
 
 class ZephyrAsciiRenderer {
   private container: HTMLDivElement;
-  private renderer: THREE.WebGLRenderer | null = null;
-  private scene = new THREE.Scene();
-  private camera = new THREE.PerspectiveCamera(45, 1, 1, 1000);
-  private mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial> | null = null;
-  private texture: THREE.CanvasTexture | null = null;
+  private surface = createLogoSurface();
+  private rotation = { x: 0, y: 0 };
   private textCanvas = document.createElement("canvas");
   private sampleCanvas = document.createElement("canvas");
   private sampleContext = this.sampleCanvas.getContext("2d", { willReadFrequently: true });
@@ -255,29 +220,21 @@ class ZephyrAsciiRenderer {
 
   constructor(container: HTMLDivElement) {
     this.container = container;
-    this.camera.position.z = 30;
     this.handlePointerMove = this.handlePointerMove.bind(this);
     this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
   }
 
-  async init() {
+  start() {
     this.pre.className = "ascii-logo-pre";
     this.container.appendChild(this.pre);
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true });
-    this.renderer.setPixelRatio(1);
-    this.renderer.setClearColor(0xffffff, 0);
-
-    this.createMesh();
+    this.surface?.canvas.addEventListener("webglcontextlost", this.handleContextLoss);
     this.resize();
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(this.container);
     this.container.addEventListener("pointermove", this.handlePointerMove);
     document.addEventListener("visibilitychange", this.handleVisibilityChange);
-  }
-
-  start() {
     this.running = true;
     this.animate();
   }
@@ -288,53 +245,35 @@ class ZephyrAsciiRenderer {
     this.resizeObserver?.disconnect();
     this.container.removeEventListener("pointermove", this.handlePointerMove);
     document.removeEventListener("visibilitychange", this.handleVisibilityChange);
-    this.mesh?.geometry.dispose();
-    this.mesh?.material.dispose();
-    this.texture?.dispose();
-    this.scene.clear();
-    this.renderer?.dispose();
-    this.renderer?.forceContextLoss();
+    this.surface?.canvas.removeEventListener("webglcontextlost", this.handleContextLoss);
+    this.surface?.dispose();
     this.pre.remove();
   }
 
-  private createMesh() {
-    const context = this.textCanvas.getContext("2d");
-    if (!context) return;
-
-    this.texture = new THREE.CanvasTexture(this.textCanvas);
-    this.texture.minFilter = THREE.NearestFilter;
-    this.texture.magFilter = THREE.NearestFilter;
-
-    const geometry = new THREE.PlaneGeometry(1, 1, 36, 16);
-    const material = new THREE.ShaderMaterial({
-      vertexShader,
-      fragmentShader,
-      transparent: true,
-      uniforms: {
-        uTime: { value: 0 },
-        uTexture: { value: this.texture },
-        uEnableWaves: { value: 1 },
-      },
-    });
-
-    this.mesh = new THREE.Mesh(geometry, material);
-    this.scene.add(this.mesh);
-  }
+  private handleContextLoss = () => {
+    // Keep a static ASCII label if the GPU becomes unavailable.
+    this.surface = null;
+    if (this.animationFrame) cancelAnimationFrame(this.animationFrame);
+    this.animationFrame = 0;
+    this.resize();
+  };
 
   private resize() {
     const rect = this.container.getBoundingClientRect();
     const width = Math.max(1, rect.width);
     const height = Math.max(1, rect.height);
-    this.camera.aspect = width / height;
-    this.camera.updateProjectionMatrix();
-    this.renderer?.setSize(width, height, false);
     this.drawTextTexture(width);
     this.resetAsciiCanvas(width, height);
+    if (this.surface) {
+      this.surface.resize(width, height, this.textCanvas);
+    } else {
+      this.asciify(width / height);
+    }
   }
 
   private drawTextTexture(width: number) {
     const context = this.textCanvas.getContext("2d");
-    if (!context || !this.texture) return;
+    if (!context) return;
 
     const fontSize = Math.round(Math.min(240, Math.max(96, width * 0.18)));
     const font = `600 ${fontSize}px Georgia, Cambria, "Times New Roman", serif`;
@@ -349,18 +288,6 @@ class ZephyrAsciiRenderer {
     context.font = font;
     context.textBaseline = "middle";
     context.fillText("Zephyr", 24, canvasHeight / 2);
-    this.texture.needsUpdate = true;
-
-    if (this.mesh) {
-      const aspect = canvasWidth / canvasHeight;
-      const fov = THREE.MathUtils.degToRad(this.camera.fov);
-      const visibleHeight = 2 * Math.tan(fov / 2) * this.camera.position.z;
-      const visibleWidth = visibleHeight * this.camera.aspect;
-      const targetWidth = Math.min(visibleWidth * 0.86, visibleHeight * 2.35);
-      const targetHeight = targetWidth / aspect;
-      this.mesh.position.set(0, 0, 0);
-      this.mesh.scale.set(targetWidth, targetHeight, 1);
-    }
   }
 
   private resetAsciiCanvas(width: number, height: number) {
@@ -374,33 +301,38 @@ class ZephyrAsciiRenderer {
   }
 
   private animate = () => {
-    if (!this.running) return;
+    if (!this.running || !this.surface) return;
     if (document.visibilityState !== "visible") {
       this.animationFrame = 0;
       return;
     }
 
     const time = performance.now() * 0.001;
-    if (this.mesh) {
-      this.mesh.rotation.x += ((0.5 - this.mouse.y) * 0.026 - this.mesh.rotation.x) * 0.014;
-      this.mesh.rotation.y += ((this.mouse.x - 0.5) * 0.038 - this.mesh.rotation.y) * 0.014;
-      this.mesh.material.uniforms.uTime.value = time * 0.35;
-    }
+    this.rotation.x += ((0.5 - this.mouse.y) * 0.026 - this.rotation.x) * 0.014;
+    this.rotation.y += ((this.mouse.x - 0.5) * 0.038 - this.rotation.y) * 0.014;
 
-    this.renderer?.render(this.scene, this.camera);
     if (time - this.lastAsciiAt > 0.034) {
       this.lastAsciiAt = time;
+      // Only the sampled ASCII text is visible. Keep pointer smoothing at
+      // display cadence, but draw the offscreen canvas only when it is read.
+      this.surface.draw(time * 0.35, this.rotation.x, this.rotation.y);
       this.asciify();
     }
     this.animationFrame = requestAnimationFrame(this.animate);
   };
 
-  private asciify() {
-    if (!this.renderer || !this.sampleContext) return;
+  private asciify(aspect = 1) {
+    if (!this.sampleContext) return;
     const width = this.sampleCanvas.width;
     const height = this.sampleCanvas.height;
     this.sampleContext.clearRect(0, 0, width, height);
-    this.sampleContext.drawImage(this.renderer.domElement, 0, 0, width, height);
+    if (this.surface) {
+      this.sampleContext.drawImage(this.surface.canvas, 0, 0, width, height);
+    } else {
+      const w = width * Math.min(0.86, 2.35 / aspect);
+      const h = (w / width) * height * aspect * (this.textCanvas.height / this.textCanvas.width);
+      this.sampleContext.drawImage(this.textCanvas, (width - w) / 2, (height - h) / 2, w, h);
+    }
     const data = this.sampleContext.getImageData(0, 0, width, height).data;
     const charset = " .'`^,:;Il!i~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
     let output = "";

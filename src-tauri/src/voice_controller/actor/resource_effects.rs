@@ -33,6 +33,7 @@ impl VoiceSessionActor {
             .is_some_and(|resources| resources.session_id == session_id)
         {
             if let Some(session) = self.resources.take() {
+                session.audio_queue.close_input();
                 let stage = if self.runtime.phase == VoicePhase::Recording {
                     IncidentStage::Capture
                 } else {
@@ -102,6 +103,7 @@ impl VoiceSessionActor {
             self.resources = Some(session);
             return;
         }
+        session.audio_queue.close_input();
         let queue = session.audio_queue.snapshot();
         let duration = session.started_at.elapsed();
         let mut incident =

@@ -3,10 +3,9 @@ use crate::incident::IncidentSink;
 use crate::provider::{AudioChunk, AudioStreamInfo};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
-use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{mpsc::error::TrySendError, mpsc::Sender, Notify};
@@ -42,8 +41,6 @@ impl IncidentAudioTap {
         });
     }
 }
-const DEFAULT_CHUNK_MS: u16 = 200;
-const PREROLL_MS: u16 = 300;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -55,8 +52,10 @@ pub enum AudioError {
     BuildStream(String),
     #[error("failed to start audio input stream: {0}")]
     PlayStream(String),
-    #[error("recording has not started")]
-    NotRecording,
+    #[error("recording was cancelled during startup")]
+    Cancelled,
+    #[error("recording buffer is unavailable")]
+    CaptureUnavailable,
     #[error("WAV encoding failed: {0}")]
     Encode(String),
     #[error("audio queue overflowed")]
@@ -65,10 +64,20 @@ pub enum AudioError {
 
 #[derive(Debug, Default)]
 pub struct AudioQueueMonitor {
+    first_input: OnceLock<Instant>,
+    input_closed: OnceLock<Instant>,
+    tail_queued: OnceLock<Instant>,
     packets: AtomicU64,
     high_watermark: AtomicUsize,
     overflow: AtomicBool,
     notify: Notify,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CaptureTiming {
+    pub first_input: Instant,
+    pub input_closed: Instant,
+    pub tail_queued: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +88,20 @@ pub struct AudioQueueSnapshot {
 }
 
 impl AudioQueueMonitor {
+    pub(crate) fn capture_timing(&self) -> Option<CaptureTiming> {
+        Some(CaptureTiming {
+            first_input: *self.first_input.get()?,
+            input_closed: *self.input_closed.get()?,
+            tail_queued: *self.tail_queued.get()?,
+        })
+    }
+
+    // Seal input as soon as the controller accepts Stop, even if the
+    // audio actor hasn't received the command to flush the tail yet.
+    pub(crate) fn close_input(&self) {
+        let _ = self.input_closed.set(Instant::now());
+    }
+
     fn record_sent(&self, sender: &Sender<AudioChunk>) {
         self.packets.fetch_add(1, Ordering::Relaxed);
         let used = sender.max_capacity().saturating_sub(sender.capacity());
@@ -89,6 +112,11 @@ impl AudioQueueMonitor {
         if !self.overflow.swap(true, Ordering::AcqRel) {
             self.notify.notify_waiters();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_overflow(&self) {
+        self.record_overflow();
     }
 
     pub async fn overflowed(&self) {
@@ -117,96 +145,27 @@ pub struct AudioBuffer {
     pub duration: Duration,
 }
 
-pub struct Recorder {
-    stream: Option<Stream>,
-    capture: Arc<Mutex<CaptureBuffer>>,
-    chunk_sender: Option<Sender<AudioChunk>>,
-    queue_monitor: Option<Arc<AudioQueueMonitor>>,
-    incident_tap: Option<IncidentAudioTap>,
-    stream_info: AudioStreamInfo,
-    samples_per_chunk: usize,
-    started_at: Option<Instant>,
-}
+type Capture = Arc<Mutex<Option<CaptureBuffer>>>;
 
-impl Default for Recorder {
-    fn default() -> Self {
-        Self {
-            stream: None,
-            capture: Arc::new(Mutex::new(CaptureBuffer::new(TARGET_SAMPLE_RATE))),
-            chunk_sender: None,
-            queue_monitor: None,
-            incident_tap: None,
-            stream_info: AudioStreamInfo {
-                sample_rate: TARGET_SAMPLE_RATE,
-                channels: TARGET_CHANNELS,
-                encoding: PCM_ENCODING,
-                chunk_duration_ms: DEFAULT_CHUNK_MS,
-            },
-            samples_per_chunk: samples_per_chunk(
-                TARGET_SAMPLE_RATE,
-                TARGET_CHANNELS,
-                DEFAULT_CHUNK_MS,
-            ),
-            started_at: None,
-        }
-    }
+// One stream and callback destination per activation. Neither is reused
+// across recordings, including after a failed or cancelled start.
+pub struct Recorder<S = Stream> {
+    _stream: S,
+    capture: Capture,
+    started_at: Instant,
 }
 
 impl Recorder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[allow(dead_code)]
-    pub fn warm_up(&mut self) -> Result<(), AudioError> {
-        self.ensure_stream(DEFAULT_CHUNK_MS)
-    }
-
     pub fn start_streaming(
-        &mut self,
         chunk_duration_ms: u16,
         chunk_sender: Sender<AudioChunk>,
         queue_monitor: Arc<AudioQueueMonitor>,
         incident_tap: Option<IncidentAudioTap>,
-    ) -> Result<AudioStreamInfo, AudioError> {
-        self.ensure_stream(chunk_duration_ms)?;
-
-        let stream_info = AudioStreamInfo {
-            sample_rate: TARGET_SAMPLE_RATE,
-            channels: TARGET_CHANNELS,
-            encoding: PCM_ENCODING,
-            chunk_duration_ms,
-        };
-        let samples_per_chunk = samples_per_chunk(
-            stream_info.sample_rate,
-            stream_info.channels,
-            chunk_duration_ms,
-        );
-
-        if let Ok(mut capture) = self.capture.lock() {
-            capture.start_recording(
-                chunk_sender.clone(),
-                queue_monitor.clone(),
-                samples_per_chunk,
-                chunk_duration_ms,
-                incident_tap.clone(),
-            );
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(Self, AudioStreamInfo), AudioError> {
+        if cancelled() {
+            return Err(AudioError::Cancelled);
         }
-
-        self.chunk_sender = Some(chunk_sender);
-        self.queue_monitor = Some(queue_monitor);
-        self.stream_info = stream_info.clone();
-        self.samples_per_chunk = samples_per_chunk;
-        self.incident_tap = incident_tap;
-        self.started_at = Some(Instant::now());
-        Ok(stream_info)
-    }
-
-    fn ensure_stream(&mut self, chunk_duration_ms: u16) -> Result<(), AudioError> {
-        if self.stream.is_some() {
-            return Ok(());
-        }
-
         let host = cpal::default_host();
         let device = host
             .default_input_device()
@@ -218,7 +177,10 @@ impl Recorder {
         let config = supported_config.config();
         let input_sample_rate = config.sample_rate;
         let input_channels = config.channels as usize;
-        let capture = Arc::new(Mutex::new(CaptureBuffer::new(input_sample_rate)));
+        if cancelled() {
+            return Err(AudioError::Cancelled);
+        }
+        let capture = Arc::new(Mutex::new(None));
 
         let stream = match sample_format {
             SampleFormat::F32 => {
@@ -256,60 +218,94 @@ impl Recorder {
         }
         .map_err(|error| AudioError::BuildStream(error.to_string()))?;
 
-        stream
-            .play()
-            .map_err(|error| AudioError::PlayStream(error.to_string()))?;
+        let buffer = CaptureBuffer::new(
+            input_sample_rate,
+            chunk_duration_ms,
+            chunk_sender,
+            queue_monitor,
+            incident_tap,
+        );
+        let recorder = Self::activate(stream, capture, buffer, cancelled, |stream| {
+            stream
+                .play()
+                .map_err(|error| AudioError::PlayStream(error.to_string()))
+        })?;
+        Ok((
+            recorder,
+            AudioStreamInfo {
+                sample_rate: TARGET_SAMPLE_RATE,
+                channels: TARGET_CHANNELS,
+                encoding: PCM_ENCODING,
+                chunk_duration_ms,
+            },
+        ))
+    }
+}
 
-        self.stream = Some(stream);
-        self.capture = capture;
-        self.stream_info.chunk_duration_ms = chunk_duration_ms;
-        self.samples_per_chunk =
-            samples_per_chunk(TARGET_SAMPLE_RATE, TARGET_CHANNELS, chunk_duration_ms);
-        Ok(())
+impl<S> Recorder<S> {
+    #[cfg(test)]
+    pub(crate) fn simulated(
+        stream: S,
+        sender: Sender<AudioChunk>,
+        monitor: Arc<AudioQueueMonitor>,
+    ) -> Self {
+        Self::activate(
+            stream,
+            Arc::default(),
+            CaptureBuffer::new(TARGET_SAMPLE_RATE, 1, sender, monitor, None),
+            || false,
+            |_| Ok(()),
+        )
+        .unwrap()
     }
 
-    pub fn stop_streaming(&mut self) -> Result<Duration, AudioError> {
-        let started_at = self.started_at.take().ok_or(AudioError::NotRecording)?;
-        let duration = started_at.elapsed();
-
-        if let Some(sender) = self.chunk_sender.take() {
-            let final_samples = self
-                .capture
-                .lock()
-                .map(|mut capture| capture.stop_recording())
-                .unwrap_or_default();
-
-            let chunk = AudioChunk {
-                bytes: samples_to_le_bytes(&final_samples).into(),
-                duration_ms: estimate_duration_ms(
-                    final_samples.len(),
-                    self.stream_info.sample_rate,
-                    self.stream_info.channels,
-                ),
-                is_final: true,
-            };
-            if let Some(tap) = &self.incident_tap {
-                tap.emit(&chunk);
-            }
-            match sender.try_send(chunk) {
-                Ok(()) => {
-                    if let Some(monitor) = self.queue_monitor.take() {
-                        monitor.record_sent(&sender);
-                    }
-                }
-                Err(TrySendError::Full(_)) => {
-                    if let Some(monitor) = self.queue_monitor.take() {
-                        monitor.record_overflow();
-                    }
-                    return Err(AudioError::QueueOverflow);
-                }
-                Err(TrySendError::Closed(_)) => {
-                    self.queue_monitor.take();
-                }
-            }
+    fn activate(
+        stream: S,
+        capture: Capture,
+        buffer: CaptureBuffer,
+        cancelled: impl Fn() -> bool,
+        play: impl FnOnce(&S) -> Result<(), AudioError>,
+    ) -> Result<Self, AudioError> {
+        // Device negotiation may have taken longer than the key press.
+        // Attach before play so that even a synchronous first callback counts.
+        if cancelled() {
+            return Err(AudioError::Cancelled);
         }
+        *capture.lock().map_err(|_| AudioError::CaptureUnavailable)? = Some(buffer);
+        let started = play(&stream);
+        if started.is_err() || cancelled() {
+            capture
+                .lock()
+                .map_err(|_| AudioError::CaptureUnavailable)?
+                .take();
+            return Err(started.err().unwrap_or(AudioError::Cancelled));
+        }
+        Ok(Self {
+            _stream: stream,
+            capture,
+            started_at: Instant::now(),
+        })
+    }
 
-        self.incident_tap = None;
+    pub fn stop_streaming(&self) -> Result<Duration, AudioError> {
+        let buffer = self
+            .capture
+            .lock()
+            .map_err(|_| AudioError::CaptureUnavailable)?
+            .take()
+            .ok_or(AudioError::CaptureUnavailable)?;
+        // Time waiting in the Stop mailbox must not turn a short tap into
+        // a long enough recording to authorize a transcript.
+        let duration = buffer
+            .monitor
+            .input_closed
+            .get()
+            .copied()
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.started_at);
+        // The callback can no longer enqueue PCM. Publish the final marker
+        // before CPAL tears down its device thread, without holding the lock.
+        buffer.finish()?;
         Ok(duration)
     }
 }
@@ -366,10 +362,6 @@ fn samples_per_chunk(sample_rate: u32, channels: u16, chunk_duration_ms: u16) ->
     ((sample_rate as u64 * channels as u64 * chunk_duration_ms as u64) / 1000).max(1) as usize
 }
 
-fn preroll_samples() -> usize {
-    samples_per_chunk(TARGET_SAMPLE_RATE, TARGET_CHANNELS, PREROLL_MS)
-}
-
 fn estimate_duration_ms(sample_count: usize, sample_rate: u32, channels: u16) -> u16 {
     if sample_count == 0 || sample_rate == 0 || channels == 0 {
         return 0;
@@ -387,104 +379,91 @@ fn samples_to_le_bytes(samples: &[i16]) -> Vec<u8> {
 
 struct CaptureBuffer {
     pending_samples: Vec<i16>,
-    preroll_samples: VecDeque<i16>,
     resampler: AveragingResampler,
-    sender: Option<(
-        Sender<AudioChunk>,
-        Arc<AudioQueueMonitor>,
-        Option<IncidentAudioTap>,
-    )>,
+    sender: Sender<AudioChunk>,
+    monitor: Arc<AudioQueueMonitor>,
+    incident_tap: Option<IncidentAudioTap>,
     samples_per_chunk: usize,
     chunk_duration_ms: u16,
-    max_preroll_samples: usize,
 }
 
 impl CaptureBuffer {
-    fn new(input_sample_rate: u32) -> Self {
-        Self {
-            pending_samples: Vec::new(),
-            preroll_samples: VecDeque::with_capacity(preroll_samples()),
-            resampler: AveragingResampler::new(input_sample_rate, TARGET_SAMPLE_RATE),
-            sender: None,
-            samples_per_chunk: samples_per_chunk(
-                TARGET_SAMPLE_RATE,
-                TARGET_CHANNELS,
-                DEFAULT_CHUNK_MS,
-            ),
-            chunk_duration_ms: DEFAULT_CHUNK_MS,
-            max_preroll_samples: preroll_samples(),
-        }
-    }
-
-    fn push_mono_sample(&mut self, sample: f32) {
-        let is_recording = self.sender.is_some();
-        let before_len = self.pending_samples.len();
-        self.resampler.push(sample, &mut self.pending_samples);
-
-        if !is_recording {
-            let new_samples = self.pending_samples[before_len..].to_vec();
-            for sample in new_samples {
-                self.push_preroll_sample(sample);
-            }
-        }
-
-        if let Some((sender, monitor, tap)) = &self.sender {
-            emit_ready_chunks(
-                &mut self.pending_samples,
-                self.samples_per_chunk,
-                self.chunk_duration_ms,
-                sender,
-                monitor,
-                tap.as_ref(),
-            );
-        } else {
-            self.pending_samples.clear();
-        }
-    }
-
-    fn start_recording(
-        &mut self,
+    fn new(
+        input_sample_rate: u32,
+        chunk_duration_ms: u16,
         sender: Sender<AudioChunk>,
         monitor: Arc<AudioQueueMonitor>,
-        samples_per_chunk: usize,
-        chunk_duration_ms: u16,
         incident_tap: Option<IncidentAudioTap>,
-    ) {
-        let before_len = self.pending_samples.len();
-        self.resampler.flush(&mut self.pending_samples);
-        let flushed_samples = self.pending_samples[before_len..].to_vec();
-        for sample in flushed_samples {
-            self.push_preroll_sample(sample);
-        }
-
-        self.pending_samples = self.preroll_samples.iter().copied().collect();
-        self.preroll_samples.clear();
-        self.samples_per_chunk = samples_per_chunk;
-        self.chunk_duration_ms = chunk_duration_ms;
-        self.sender = Some((sender, monitor, incident_tap));
-        if let Some((sender, monitor, tap)) = &self.sender {
-            emit_ready_chunks(
-                &mut self.pending_samples,
-                self.samples_per_chunk,
-                self.chunk_duration_ms,
-                sender,
-                monitor,
-                tap.as_ref(),
-            );
+    ) -> Self {
+        let samples_per_chunk =
+            samples_per_chunk(TARGET_SAMPLE_RATE, TARGET_CHANNELS, chunk_duration_ms);
+        Self {
+            pending_samples: Vec::with_capacity(samples_per_chunk),
+            resampler: AveragingResampler::new(input_sample_rate, TARGET_SAMPLE_RATE),
+            sender,
+            monitor,
+            incident_tap,
+            samples_per_chunk,
+            chunk_duration_ms,
         }
     }
 
-    fn stop_recording(&mut self) -> Vec<i16> {
-        self.resampler.flush(&mut self.pending_samples);
-        self.sender = None;
-        std::mem::take(&mut self.pending_samples)
+    fn push_mono_samples(&mut self, samples: impl Iterator<Item = f32>) {
+        if self.monitor.input_closed.get().is_some() {
+            return;
+        }
+        if samples.size_hint().0 > 0 {
+            self.monitor.first_input.get_or_init(Instant::now);
+        }
+        let pending = &mut self.pending_samples;
+        for sample in samples {
+            self.resampler.push(sample, |pcm| pending.push(pcm));
+            if pending.len() >= self.samples_per_chunk {
+                emit_ready_chunks(
+                    pending,
+                    self.samples_per_chunk,
+                    self.chunk_duration_ms,
+                    &self.sender,
+                    &self.monitor,
+                    self.incident_tap.as_ref(),
+                );
+            }
+        }
     }
 
-    fn push_preroll_sample(&mut self, sample: i16) {
-        self.preroll_samples.push_back(sample);
-        while self.preroll_samples.len() > self.max_preroll_samples {
-            self.preroll_samples.pop_front();
+    fn finish(mut self) -> Result<(), AudioError> {
+        if let Some(sample) = self.resampler.flush() {
+            self.pending_samples.push(sample);
         }
+        let chunk = AudioChunk {
+            bytes: samples_to_le_bytes(&self.pending_samples).into(),
+            duration_ms: estimate_duration_ms(
+                self.pending_samples.len(),
+                TARGET_SAMPLE_RATE,
+                TARGET_CHANNELS,
+            ),
+            is_final: true,
+        };
+        if let Some(tap) = self.incident_tap {
+            tap.emit(&chunk);
+        }
+        // A previous overflow still forbids delivery after the queue drains.
+        if self.monitor.overflow.load(Ordering::Acquire) {
+            return Err(AudioError::QueueOverflow);
+        }
+        let queued_at = Instant::now();
+        match self.sender.try_send(chunk) {
+            Ok(()) => {
+                let _ = self.monitor.tail_queued.set(queued_at);
+                self.monitor.record_sent(&self.sender);
+            }
+            Err(TrySendError::Full(_)) => {
+                self.monitor.record_overflow();
+                return Err(AudioError::QueueOverflow);
+            }
+            Err(TrySendError::Closed(_)) => {}
+        }
+        Ok(())
     }
 }
 
@@ -507,7 +486,7 @@ impl AveragingResampler {
         }
     }
 
-    fn push(&mut self, sample: f32, output: &mut Vec<i16>) {
+    fn push(&mut self, sample: f32, mut emit: impl FnMut(i16)) {
         self.sum += sample;
         self.count += 1;
         self.phase += self.output_per_input;
@@ -519,23 +498,23 @@ impl AveragingResampler {
                 self.sum / self.count as f32
             };
             self.last_output = output_sample;
-            output.push(f32_to_i16(output_sample));
+            emit(f32_to_i16(output_sample));
             self.sum = 0.0;
             self.count = 0;
             self.phase -= 1.0;
         }
     }
 
-    fn flush(&mut self, output: &mut Vec<i16>) {
+    fn flush(&mut self) -> Option<i16> {
         if self.count == 0 {
-            return;
+            return None;
         }
         let sample = self.sum / self.count as f32;
         self.last_output = sample;
-        output.push(f32_to_i16(sample));
         self.sum = 0.0;
         self.count = 0;
         self.phase = 0.0;
+        Some(f32_to_i16(sample))
     }
 }
 
@@ -543,26 +522,26 @@ fn f32_to_i16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
 }
 
-fn push_f32(data: &[f32], channels: usize, capture: &Arc<Mutex<CaptureBuffer>>) {
+fn push_f32(data: &[f32], channels: usize, capture: &Capture) {
     if let Ok(mut capture) = capture.lock() {
-        for sample in mono_f32_frames(data, channels) {
-            capture.push_mono_sample(sample);
+        if let Some(buffer) = capture.as_mut() {
+            buffer.push_mono_samples(mono_f32_frames(data, channels));
         }
     }
 }
 
-fn push_i16(data: &[i16], channels: usize, capture: &Arc<Mutex<CaptureBuffer>>) {
+fn push_i16(data: &[i16], channels: usize, capture: &Capture) {
     if let Ok(mut capture) = capture.lock() {
-        for sample in mono_i16_frames(data, channels) {
-            capture.push_mono_sample(sample);
+        if let Some(buffer) = capture.as_mut() {
+            buffer.push_mono_samples(mono_i16_frames(data, channels));
         }
     }
 }
 
-fn push_u16(data: &[u16], channels: usize, capture: &Arc<Mutex<CaptureBuffer>>) {
+fn push_u16(data: &[u16], channels: usize, capture: &Capture) {
     if let Ok(mut capture) = capture.lock() {
-        for sample in mono_u16_frames(data, channels) {
-            capture.push_mono_sample(sample);
+        if let Some(buffer) = capture.as_mut() {
+            buffer.push_mono_samples(mono_u16_frames(data, channels));
         }
     }
 }
@@ -605,12 +584,12 @@ fn emit_ready_chunks(
     incident_tap: Option<&IncidentAudioTap>,
 ) {
     while samples.len() >= samples_per_chunk {
-        let chunk_samples = samples.drain(..samples_per_chunk).collect::<Vec<_>>();
         let chunk = AudioChunk {
-            bytes: bytes::Bytes::from(samples_to_le_bytes(&chunk_samples)),
+            bytes: bytes::Bytes::from(samples_to_le_bytes(&samples[..samples_per_chunk])),
             duration_ms: chunk_duration_ms,
             is_final: false,
         };
+        samples.drain(..samples_per_chunk);
         if let Some(tap) = incident_tap {
             tap.emit(&chunk);
         }
@@ -702,6 +681,26 @@ mod tests {
     }
 
     #[test]
+    fn stop_rejects_earlier_overflow_even_after_the_consumer_catches_up() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let monitor = Arc::new(AudioQueueMonitor::default());
+        let recorder = Recorder::simulated((), sender, monitor.clone());
+        push_f32(&[0.25; 32], 1, &recorder.capture);
+        assert!(monitor.snapshot().overflow);
+        assert!(!receiver.try_recv().unwrap().is_final);
+        assert!(matches!(
+            recorder.stop_streaming(),
+            Err(AudioError::QueueOverflow)
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert_eq!(monitor.snapshot().packets, 1);
+        assert!(recorder.capture.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn closed_audio_consumer_is_not_reported_as_overflow() {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let monitor = AudioQueueMonitor::default();
@@ -723,16 +722,151 @@ mod tests {
     }
 
     #[test]
-    fn idle_warm_capture_keeps_only_bounded_preroll() {
-        let mut capture = CaptureBuffer::new(TARGET_SAMPLE_RATE);
-
-        for _ in 0..(preroll_samples() + 100) {
-            capture.push_mono_sample(0.25);
-        }
-
-        assert_eq!(capture.pending_samples.len(), 0);
-        assert_eq!(capture.preroll_samples.len(), preroll_samples());
+    fn cancelled_negotiation_never_plays_or_accepts_audio() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let capture = Capture::default();
+        let buffer = CaptureBuffer::new(48_000, 200, sender, Arc::default(), None);
+        let result = Recorder::activate(
+            (),
+            capture.clone(),
+            buffer,
+            || true,
+            |_| panic!("play must not be called"),
+        );
+        assert!(matches!(result, Err(AudioError::Cancelled)));
+        assert!(capture.lock().unwrap().is_none());
+        assert!(receiver.is_closed() && receiver.is_empty());
     }
+
+    #[test]
+    fn failed_play_detaches_the_capture_destination() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let capture = Capture::default();
+        let buffer = CaptureBuffer::new(48_000, 200, sender, Arc::default(), None);
+        let result = Recorder::activate(
+            (),
+            capture.clone(),
+            buffer,
+            || false,
+            |_| Err(AudioError::PlayStream("test".into())),
+        );
+        assert!(matches!(result, Err(AudioError::PlayStream(_))));
+        assert!(capture.lock().unwrap().is_none());
+        assert!(receiver.is_closed() && receiver.is_empty());
+    }
+
+    #[test]
+    fn cancellation_during_play_detaches_before_returning() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let capture = Capture::default();
+        let cancelled = AtomicBool::new(false);
+        let result = Recorder::activate(
+            (),
+            capture.clone(),
+            CaptureBuffer::new(48_000, 200, sender, Arc::default(), None),
+            || cancelled.load(Ordering::Acquire),
+            |_| {
+                cancelled.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(AudioError::Cancelled)));
+        assert!(capture.lock().unwrap().is_none());
+        assert!(receiver.is_closed() && receiver.is_empty());
+    }
+
+    #[test]
+    fn delayed_stop_uses_the_first_close_time_for_minimum_duration() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(4);
+        let monitor = Arc::new(AudioQueueMonitor::default());
+        let mut recorder = Recorder::simulated((), sender, monitor.clone());
+        recorder.started_at = Instant::now() - Duration::from_secs(1);
+        let short = Duration::from_millis(150);
+        monitor
+            .input_closed
+            .set(recorder.started_at + short)
+            .unwrap();
+        monitor.close_input();
+        assert_eq!(recorder.stop_streaming().unwrap(), short);
+        assert!(monitor.capture_timing().is_none());
+    }
+
+    #[test]
+    fn first_callback_is_kept_but_stopped_and_late_samples_never_cross_sessions() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        let monitor = Arc::new(AudioQueueMonitor::default());
+        let capture = Capture::default();
+        push_f32(&[0.5; 4800], 1, &capture);
+        let buffer = CaptureBuffer::new(TARGET_SAMPLE_RATE, 200, sender, monitor.clone(), None);
+        let first = Recorder::activate(
+            (),
+            capture.clone(),
+            buffer,
+            || false,
+            |_| {
+                push_f32(&[0.25; 3201], 1, &capture);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let first_input = *monitor.first_input.get().unwrap();
+        monitor.close_input();
+        push_f32(&[0.75; 4800], 1, &capture);
+        first.stop_streaming().unwrap();
+        let timing = monitor.capture_timing().unwrap();
+        assert_eq!(timing.first_input, first_input);
+        assert!(timing.first_input <= timing.input_closed);
+        assert!(timing.input_closed <= timing.tail_queued);
+        assert!(capture.lock().unwrap().is_none());
+        assert_eq!(
+            receiver.try_recv().unwrap().bytes,
+            samples_to_le_bytes(&[f32_to_i16(0.25); 3200])
+        );
+        let tail = receiver.try_recv().unwrap();
+        assert!(tail.is_final);
+        assert_eq!(tail.bytes.as_ref(), f32_to_i16(0.25).to_le_bytes());
+        assert!(receiver.is_closed() && receiver.is_empty());
+        let (sender, mut next) = tokio::sync::mpsc::channel(4);
+        let second = Recorder::simulated((), sender, Arc::default());
+        push_f32(&[0.5; 4800], 1, &capture);
+        push_f32(&[-0.25], 1, &second.capture);
+        second.stop_streaming().unwrap();
+        let only = next.try_recv().unwrap();
+        assert!(only.is_final);
+        assert_eq!(only.bytes.as_ref(), f32_to_i16(-0.25).to_le_bytes());
+        assert!(next.is_closed() && next.is_empty());
+    }
+
+    #[test]
+    fn downsampling_flushes_only_the_recorded_partial_group() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        let mut buffer = CaptureBuffer::new(48_000, 1, sender, Arc::default(), None);
+        buffer.push_mono_samples([0.0, 0.75, 0.0, -0.5].into_iter());
+        buffer.finish().unwrap();
+        assert_eq!(
+            receiver.try_recv().unwrap().bytes,
+            samples_to_le_bytes(&[0.25, -0.5].map(f32_to_i16))
+        );
+    }
+
+    #[test]
+    fn upsampling_keeps_every_output_sample_across_chunk_boundaries() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        let mut buffer = CaptureBuffer::new(8_000, 1, sender, Arc::default(), None);
+        buffer.samples_per_chunk = 3;
+        buffer.push_mono_samples([0.25, -0.25].into_iter());
+        buffer.finish().unwrap();
+        let expected = [0.25, 0.25, -0.25].map(f32_to_i16);
+        assert_eq!(
+            receiver.try_recv().unwrap().bytes,
+            samples_to_le_bytes(&expected)
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap().bytes.as_ref(),
+            f32_to_i16(-0.25).to_le_bytes()
+        );
+    }
+
     #[derive(Default)]
     struct CapturingIncidentSink {
         audio_pointers: std::sync::Mutex<Vec<usize>>,

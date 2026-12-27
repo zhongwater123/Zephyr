@@ -43,7 +43,7 @@ impl TextProcessingDeployment {
 #[derive(Clone, Debug)]
 pub struct ProcessingRequest {
     pub plan: ProcessingPlan,
-    pub prompt: PromptDocument,
+    pub prompt: Arc<PromptDocument>,
     pub transcript: FrozenTranscript,
 }
 
@@ -112,6 +112,7 @@ pub trait TextProcessor: Send + Sync {
 pub struct DeepSeekTextProcessor {
     config: Arc<ConfigService>,
     credentials: Arc<dyn CredentialStore>,
+    credential_slot: Arc<tokio::sync::Semaphore>,
     deployment: TextProcessingDeployment,
     transport: Arc<dyn DeepSeekTransport>,
 }
@@ -129,6 +130,7 @@ impl DeepSeekTextProcessor {
         Ok(Self {
             config,
             credentials,
+            credential_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             deployment: TextProcessingDeployment::from_deployment(),
             transport: Arc::new(ReqwestDeepSeekTransport { client }),
         })
@@ -144,6 +146,7 @@ impl DeepSeekTextProcessor {
         Self {
             config,
             credentials,
+            credential_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             deployment,
             transport,
         }
@@ -152,22 +155,48 @@ impl DeepSeekTextProcessor {
     async fn process_once(
         &self,
         request: ProcessingRequest,
+        started: Instant,
     ) -> Result<ProcessedText, ProcessingFailure> {
         let endpoint = chat_completions_url(&self.deployment.base_url)?;
-        if !self
-            .config
-            .snapshot()
-            .is_endpoint_trusted(&endpoint, EndpointPurpose::TextProcessing)
-        {
+        let trusted = || {
+            self.config
+                .is_endpoint_trusted(&endpoint, EndpointPurpose::TextProcessing)
+        };
+        if !trusted() {
             return Err(ProcessingFailure::Unauthorized);
         }
-        let key = self
-            .credentials
-            .load_deepseek_api_key()
-            .map_err(|_| ProcessingFailure::CredentialUnavailable)?
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(ProcessingFailure::MissingCredential)?;
-        let payload = build_request_payload(&request, &self.deployment.model)?;
+        let build_payload = || build_request_payload(&request, &self.deployment.model);
+        let (key, payload) = if let Some(key) = self.credentials.deployed_deepseek_api_key() {
+            (key, build_payload()?)
+        } else {
+            // Keep the permit with the OS read even if the request is cancelled.
+            let slot = self
+                .credential_slot
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ProcessingFailure::CredentialUnavailable)?;
+            let credentials = self.credentials.clone();
+            let lookup = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                credentials.load_deepseek_api_key()
+            });
+            let payload = build_payload()?;
+            let key = lookup
+                .await
+                .map_err(|_| ProcessingFailure::CredentialUnavailable)?
+                .map_err(|_| ProcessingFailure::CredentialUnavailable)?
+                .ok_or(ProcessingFailure::MissingCredential)?;
+            if !trusted() {
+                return Err(ProcessingFailure::Unauthorized);
+            }
+            (key, payload)
+        };
+        if key.trim().is_empty() {
+            return Err(ProcessingFailure::MissingCredential);
+        }
+        if started.elapsed() >= request.plan.deadline {
+            return Err(ProcessingFailure::Timeout);
+        }
         let response = self.transport.execute(&endpoint, &key, payload).await?;
         parse_response(
             &response.body,
@@ -186,7 +215,7 @@ impl TextProcessor for DeepSeekTextProcessor {
     ) -> Result<ProcessedText, ProcessingFailure> {
         let deadline = request.plan.deadline;
         let started = Instant::now();
-        match tokio::time::timeout(deadline, self.process_once(request)).await {
+        match tokio::time::timeout(deadline, self.process_once(request, started)).await {
             Err(_) => Err(ProcessingFailure::Timeout),
             Ok(_) if started.elapsed() >= deadline => Err(ProcessingFailure::Timeout),
             Ok(result) => result,
@@ -229,14 +258,17 @@ impl DeepSeekTransport for ReqwestDeepSeekTransport {
             .send()
             .await
             .map_err(|_| ProcessingFailure::HttpFailed)?;
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-        {
+        // No error body can become a valid completion. Release the frozen
+        // transcript fallback as soon as we have a definitive status.
+        let status = response.status();
+        if status != StatusCode::OK {
+            return Err(ProcessingFailure::HttpFailed);
+        }
+        let length = response.content_length().unwrap_or(0);
+        if length > MAX_RESPONSE_BYTES as u64 {
             return Err(ProcessingFailure::InvalidSchema);
         }
-        let status = response.status();
-        let mut body = Vec::new();
+        let mut body = Vec::with_capacity(length as usize);
         while let Some(chunk) = response
             .chunk()
             .await
@@ -389,6 +421,8 @@ mod tests {
     };
     use crate::repositories::ConfigRepository;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
     struct MemoryConfigRepository;
 
@@ -402,8 +436,12 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct CountingCredentialStore {
         reads: AtomicUsize,
+        deployment_reads: AtomicUsize,
+        deployed: bool,
+        during_read: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl CredentialStore for CountingCredentialStore {
@@ -419,8 +457,16 @@ mod tests {
             Ok(None)
         }
 
+        fn deployed_deepseek_api_key(&self) -> Option<String> {
+            self.deployment_reads.fetch_add(1, Ordering::SeqCst);
+            self.deployed.then(|| "fake".into())
+        }
+
         fn load_deepseek_api_key(&self) -> Result<Option<String>, ConfigError> {
             self.reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(callback) = &self.during_read {
+                callback();
+            }
             Ok(Some("secret".to_string()))
         }
 
@@ -451,7 +497,7 @@ mod tests {
             _api_key: &str,
             _payload: Value,
         ) -> Result<TransportResponse, ProcessingFailure> {
-            panic!("transport must not run before trust and credential checks")
+            panic!("transport must not run for an unauthorized or expired request")
         }
     }
 
@@ -465,11 +511,11 @@ mod tests {
                 deadline: Duration::from_secs(20),
                 max_characters,
             },
-            prompt: PromptDocument {
+            prompt: Arc::new(PromptDocument {
                 version: "smart-polish-v2".to_string(),
                 sha256: "0".repeat(64),
                 content: "Unified smart polishing prompt".to_string(),
-            },
+            }),
             transcript: FrozenTranscript::new("嗯，测试一下".to_string()).unwrap(),
         }
     }
@@ -593,9 +639,7 @@ mod tests {
 
     #[tokio::test]
     async fn untrusted_endpoint_fails_before_shared_credential_read() {
-        let credentials = Arc::new(CountingCredentialStore {
-            reads: AtomicUsize::new(0),
-        });
+        let credentials = Arc::new(CountingCredentialStore::default());
         let config = Arc::new(ConfigService::new(
             LoadedConfig {
                 config: AppConfig::default(),
@@ -619,6 +663,220 @@ mod tests {
             Err(ProcessingFailure::Unauthorized)
         );
         assert_eq!(credentials.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(credentials.deployment_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn slow_credential_read_cannot_start_an_expired_model_request() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocked = std::sync::Mutex::new(blocked);
+        let credentials = Arc::new(CountingCredentialStore {
+            during_read: Some(Box::new(move || {
+                blocked
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+            })),
+            ..Default::default()
+        });
+        let config = Arc::new(ConfigService::new(
+            LoadedConfig {
+                config: AppConfig::default(),
+                recovery: ConfigRecovery::None,
+            },
+            Arc::new(MemoryConfigRepository),
+            credentials.clone(),
+        ));
+        let processor = DeepSeekTextProcessor::with_transport(
+            config,
+            credentials.clone(),
+            TextProcessingDeployment {
+                base_url: DEFAULT_BASE_URL.into(),
+                model: "test".into(),
+            },
+            Arc::new(PanicTransport),
+        );
+        let mut input = request(8_000);
+        input.plan.deadline = Duration::from_millis(10);
+        assert_eq!(
+            processor.process(input).await,
+            Err(ProcessingFailure::Timeout)
+        );
+        assert_eq!(
+            processor.process(request(8_000)).await,
+            Err(ProcessingFailure::CredentialUnavailable)
+        );
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn revocation_during_credential_read_prevents_submission() {
+        let mut settings = AppConfig::default();
+        settings
+            .trusted_endpoints
+            .push(crate::config::TrustedEndpoint {
+                purpose: EndpointPurpose::TextProcessing,
+                origin: "https://custom.example:443".into(),
+            });
+        let config = Arc::new(ConfigService::new(
+            LoadedConfig {
+                config: settings,
+                recovery: ConfigRecovery::None,
+            },
+            Arc::new(MemoryConfigRepository),
+            Arc::new(CountingCredentialStore::default()),
+        ));
+        let during_read = config.clone();
+        let credentials = Arc::new(CountingCredentialStore {
+            during_read: Some(Box::new(move || {
+                let revision = during_read.snapshot().revision;
+                during_read
+                    .commit_config(revision, AppConfig::default())
+                    .unwrap();
+            })),
+            ..Default::default()
+        });
+        let processor = DeepSeekTextProcessor::with_transport(
+            config,
+            credentials.clone(),
+            TextProcessingDeployment {
+                base_url: "https://custom.example".into(),
+                model: "test".into(),
+            },
+            Arc::new(PanicTransport),
+        );
+        assert_eq!(
+            processor.process(request(8_000)).await,
+            Err(ProcessingFailure::Unauthorized)
+        );
+        assert_eq!(credentials.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn deployed_key_skips_system_lookup_and_uses_verified_prompt() {
+        struct Local;
+        #[async_trait]
+        impl DeepSeekTransport for Local {
+            async fn execute(
+                &self,
+                _: &str,
+                key: &str,
+                payload: Value,
+            ) -> Result<TransportResponse, ProcessingFailure> {
+                assert_eq!(key, "fake");
+                assert!(payload["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("EXAMPLE JSON"));
+                Ok(TransportResponse {
+                    status: StatusCode::OK,
+                    body: completion(Some(text_content("完成")), "stop"),
+                })
+            }
+        }
+        let credentials = Arc::new(CountingCredentialStore {
+            deployed: true,
+            ..Default::default()
+        });
+        let config = Arc::new(ConfigService::new(
+            LoadedConfig {
+                config: AppConfig::default(),
+                recovery: ConfigRecovery::None,
+            },
+            Arc::new(MemoryConfigRepository),
+            credentials.clone(),
+        ));
+        let processor = DeepSeekTextProcessor::with_transport(
+            config,
+            credentials.clone(),
+            TextProcessingDeployment {
+                base_url: DEFAULT_BASE_URL.into(),
+                model: "test".into(),
+            },
+            Arc::new(Local),
+        );
+        let mut input = request(8_000);
+        input.prompt = crate::text_processing::PromptRepository::bundled()
+            .unwrap()
+            .load()
+            .unwrap();
+        let result = processor.process(input).await.unwrap();
+        assert_eq!(result.text, "完成");
+        assert_eq!(result.prompt_version, "smart-polish-v2");
+        assert_eq!(credentials.deployment_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(credentials.reads.load(Ordering::SeqCst), 0);
+    }
+
+    async fn local_transport() -> (ReqwestDeepSeekTransport, TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        (ReqwestDeepSeekTransport { client }, listener, endpoint)
+    }
+
+    async fn receive_test_request(stream: &mut TcpStream) {
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(stream.read_u8().await.unwrap());
+        }
+        let mut body = [0; 2];
+        stream.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"{}");
+    }
+
+    #[tokio::test]
+    async fn error_headers_release_the_caller_without_waiting_for_the_body() {
+        let (transport, listener, endpoint) = local_transport().await;
+        let (returned, done) = tokio::sync::oneshot::channel();
+        let peer = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            receive_test_request(&mut stream).await;
+            stream
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\n\r\n")
+                .await
+                .unwrap();
+            done.await.unwrap();
+        };
+        let response = async {
+            let result = transport.execute(&endpoint, "fake", json!({})).await;
+            assert!(matches!(result, Err(ProcessingFailure::HttpFailed)));
+            returned.send(()).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(peer, response)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_complete_responses_can_share_one_connection() {
+        let (transport, listener, endpoint) = local_transport().await;
+        let peer = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for _ in 0..2 {
+                receive_test_request(&mut stream).await;
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await
+                    .unwrap();
+            }
+        };
+        let requests = async {
+            for _ in 0..2 {
+                let result = transport
+                    .execute(&endpoint, "fake", json!({}))
+                    .await
+                    .unwrap();
+                assert_eq!(result.body.as_slice(), b"{}");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(peer, requests)
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

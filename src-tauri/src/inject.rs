@@ -1,6 +1,8 @@
 use crate::target_port::CapturedTarget;
 use async_trait::async_trait;
 pub use paste_protocol::{DeliveryMode, DeliveryReceipt, RestorationState, SubmissionState};
+use std::sync::Arc;
+use std::time::Instant;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -25,6 +27,9 @@ pub enum InjectError {
     #[error("clipboard content cannot be safely snapshotted: {0}")]
     ClipboardSnapshotUnsupported(String),
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[error("clipboard changed before publication")]
+    ClipboardChanged,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     #[error("delivery target changed: {0}")]
     TargetChanged(String),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -38,7 +43,21 @@ pub enum InjectError {
     Worker(String),
 }
 
+pub struct DeliveryOutcome {
+    pub receipt: DeliveryReceipt,
+    /// Local observation of the helper's explicit submission event, before restoration.
+    pub submission_observed_at: Option<Instant>,
+}
+
 #[async_trait]
 pub trait DeliveryExecutor: Send + Sync {
-    async fn deliver(&self, request: DeliveryRequest) -> Result<DeliveryReceipt, InjectError>;
+    /// No target, transcript or authority to read or change the clipboard.
+    fn warm_up(self: Arc<Self>) {}
+
+    /// Optional session-local executor. Dropping it must discard all unused work.
+    fn prepare(&self) -> Option<Arc<dyn DeliveryExecutor>> {
+        None
+    }
+
+    async fn deliver(&self, request: DeliveryRequest) -> Result<DeliveryOutcome, InjectError>;
 }

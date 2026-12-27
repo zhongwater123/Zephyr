@@ -50,7 +50,7 @@ async fn deliver_pending(job: PendingDeliveryJob) -> PendingDeliveryOutcome {
         )
         .await
     {
-        Ok(receipt) => receipt,
+        Ok(outcome) => outcome.receipt,
         Err(error) => {
             return PendingDeliveryOutcome::Retained {
                 lease,

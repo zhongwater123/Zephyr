@@ -34,7 +34,7 @@ struct PreInputStore {
     closed_session_id: u64,
     next_seq: u64,
     last_emit_at: Option<Instant>,
-    delayed_emit_scheduled: bool,
+    delayed_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -81,7 +81,7 @@ pub fn begin_preinput_session() -> u64 {
         store.next_seq = 0;
         store.current = None;
         store.last_emit_at = None;
-        store.delayed_emit_scheduled = false;
+        store.delayed_seq = None;
         return store.current_session_id;
     }
     0
@@ -130,7 +130,7 @@ fn store_preinput_payload(mut payload: PreInputPayload) -> Option<PreInputPayloa
             store.current_session_id = payload.session_id;
             store.next_seq = 0;
             store.last_emit_at = None;
-            store.delayed_emit_scheduled = false;
+            store.delayed_seq = None;
         }
         store.next_seq = store.next_seq.saturating_add(1);
         payload.seq = store.next_seq;
@@ -145,7 +145,7 @@ fn clear_current_preinput_payload(session_id: u64) -> Option<PreInputPayload> {
         if session_id == store.current_session_id {
             store.closed_session_id = store.closed_session_id.max(session_id);
             store.current = None;
-            store.delayed_emit_scheduled = false;
+            store.delayed_seq = None;
             store.next_seq = store.next_seq.saturating_add(1);
             return Some(PreInputPayload {
                 session_id,
@@ -161,12 +161,27 @@ fn clear_current_preinput_payload(session_id: u64) -> Option<PreInputPayload> {
 }
 
 #[cfg(target_os = "windows")]
+impl PreInputStore {
+    fn take_delayed(&mut self, session_id: u64, seq: u64) -> Option<PreInputPayload> {
+        if self.current_session_id != session_id || self.delayed_seq != Some(seq) {
+            return None;
+        }
+        self.delayed_seq = None;
+        self.last_emit_at = Some(Instant::now());
+        self.current.clone()
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn emit_update_coalesced(app: &AppHandle, payload: PreInputPayload) {
+    let (session_id, seq) = (payload.session_id, payload.seq);
     let delay = {
         let Ok(mut store) = preinput_store().lock() else {
-            window::emit_update(app, &payload);
             return;
         };
+        if store.current_session_id != session_id || store.next_seq != seq {
+            return;
+        }
 
         match store.last_emit_at {
             None => {
@@ -179,13 +194,13 @@ fn emit_update_coalesced(app: &AppHandle, payload: PreInputPayload) {
                 if last_emit_at.elapsed() >= Duration::from_millis(PREINPUT_EMIT_COALESCE_MS) =>
             {
                 store.last_emit_at = Some(Instant::now());
-                store.delayed_emit_scheduled = false;
+                store.delayed_seq = None;
                 drop(store);
                 window::emit_update(app, &payload);
                 return;
             }
-            Some(last_emit_at) if !store.delayed_emit_scheduled => {
-                store.delayed_emit_scheduled = true;
+            Some(last_emit_at) if store.delayed_seq.is_none() => {
+                store.delayed_seq = Some(seq);
                 Duration::from_millis(PREINPUT_EMIT_COALESCE_MS)
                     .saturating_sub(last_emit_at.elapsed())
             }
@@ -200,9 +215,7 @@ fn emit_update_coalesced(app: &AppHandle, payload: PreInputPayload) {
             let Ok(mut store) = preinput_store().lock() else {
                 return;
             };
-            store.delayed_emit_scheduled = false;
-            store.last_emit_at = Some(Instant::now());
-            store.current.clone()
+            store.take_delayed(session_id, seq)
         };
         if let Some(payload) = payload {
             window::emit_update(&app, &payload);
@@ -225,5 +238,29 @@ mod tests {
 
         assert!(clear_current_preinput_payload(stale_session).is_none());
         assert!(clear_current_preinput_payload(current_session).is_some());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn delayed_update_cannot_send_or_unschedule_a_newer_batch() {
+        let mut store = PreInputStore {
+            current_session_id: 2,
+            next_seq: 6,
+            delayed_seq: Some(4),
+            current: Some(PreInputPayload {
+                session_id: 2,
+                seq: 6,
+                text: "latest".into(),
+                state: PreInputState::Recording,
+                confirmed_chars: None,
+                message: None,
+            }),
+            ..Default::default()
+        };
+        assert!(store.take_delayed(1, 4).is_none());
+        assert!(store.take_delayed(2, 3).is_none());
+        assert!(store.last_emit_at.is_none());
+        assert_eq!(store.take_delayed(2, 4).unwrap().seq, 6);
+        assert!(store.take_delayed(2, 4).is_none());
     }
 }

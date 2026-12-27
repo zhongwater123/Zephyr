@@ -4,6 +4,7 @@
   "description": "Read-only preinput overlay permissions",
   "windows": ["preinput"],
   "permissions": [
-    "core:event:allow-listen"
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

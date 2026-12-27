@@ -17,7 +17,7 @@ flowchart TB
         revision["Component<br/>Revisioned Mutation Hook<br/><small>CAS conflict + late response handling</small>"]
         features["Component Group<br/>Feature Modules<br/><small>History + Incident Recovery, Hotwords, Pending, Shortcut, Settings</small>"]
         ipc["Component<br/>Typed IPC Client + DTOs<br/><small>ipc/client.ts, domain.ts</small>"]
-        visual["Component<br/>Lazy Visual Field<br/><small>ZephyrAsciiField / Three.js</small>"]
+        visual["Component<br/>Lazy Visual Field<br/><small>ZephyrAsciiField / WebGL 2</small>"]
     end
 
     subgraph preinput["Container: Preinput WebView"]
@@ -47,7 +47,8 @@ flowchart TB
 - Shortcut feature 在有焦点的设置字段内捕获编辑意图并维护局部录入反馈；后端负责提交结果和运行时绑定权威。具体候选、取消和提交时序见 [Current Runtime View](runtime-views.md#快捷键录入与提交)，稳定边界见 [ADR-0010](adr/0010-separate-focused-shortcut-editing.md)。
 - `useRevisionedConfigMutation` 统一携带 expected revision，拒绝迟到响应，并在冲突时回载当前配置。
 - `src/ipc/client.ts` 是组件调用 command 的唯一字符串入口；业务组件不散落 `invoke("...")`。
-- `PreInputOverlay` 只按 session ID 与 seq 接受当前会话更新；它不会装载设置、历史或 Three.js bundle。
+- 主界面按需加载 `ZephyrAsciiField`，通过 WebGL 2 绘制波纹。WebGL 2 不可用或上下文丢失时，改用 Canvas 2D 显示静态 ASCII 标志。
+- `PreInputOverlay` 先订阅显示、更新和隐藏事件，再读取一次快照。它按 session ID 与 seq 接受当前会话更新，隐藏后卸载加载动画。主窗口的样式、设置、历史和 ASCII 标志均由主窗口入口按需加载。
 
 当前实现的详细状态机、DOM 事件规则和排障信息仅记录在[非规范性 Implementation Guide](shortcut-editing.md)；这些细节不定义组件长期责任。
 
@@ -59,4 +60,4 @@ History Dialog 在产品界面聚合正式历史与“需要处理”的异常�
 
 ## 能力边界
 
-主窗口与 preinput 使用独立 Tauri capability。后端仍对敏感 command 做窗口 label 复核，因此前端 capability 不是唯一授权边界。
+主窗口与 preinput 使用独立 Tauri capability。preinput 仅允许订阅和取消订阅事件。后端仍对敏感 command 做窗口 label 复核，因此前端 capability 不是唯一授权边界。

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from "preact/hooks";
 import { RoseCurveLoader } from "./RoseCurveLoader";
-import { getPreInputTextSegments } from "./preInputModel";
+import { changedSuffixLength, getPreInputTextSegments } from "./preInputModel";
 import "./preinput.css";
 import { usePreInputPayload } from "./usePreInputPayload";
 
@@ -8,28 +8,11 @@ const LINEAR_SCROLL_SPEED_PX_PER_MS = 0.18;
 const MAX_FRAME_DELTA_MS = 48;
 const TEXT_LINE_HEIGHT_PX = 16;
 
-function getChangedSuffixLength(previousText: string, currentText: string) {
-  const previousChars = Array.from(previousText);
-  const currentChars = Array.from(currentText);
-  let commonPrefixLength = 0;
-
-  while (
-    commonPrefixLength < previousChars.length &&
-    commonPrefixLength < currentChars.length &&
-    previousChars[commonPrefixLength] === currentChars[commonPrefixLength]
-  ) {
-    commonPrefixLength += 1;
-  }
-
-  return currentChars.length - commonPrefixLength;
-}
-
 function splitTextTail(text: string, tailLength: number) {
-  const chars = Array.from(text);
-  const splitAt = Math.max(0, chars.length - tailLength);
+  const splitAt = Math.max(0, text.length - tailLength);
   return {
-    stableText: chars.slice(0, splitAt).join(""),
-    revealText: chars.slice(splitAt).join(""),
+    stableText: text.slice(0, splitAt),
+    revealText: text.slice(splitAt),
   };
 }
 
@@ -56,12 +39,11 @@ export function PreInputOverlay() {
   const segments = getPreInputTextSegments(text, payload.confirmedChars);
   const previousText =
     previousRevealSessionRef.current === payload.sessionId ? previousRevealTextRef.current : "";
-  const revealCharCount = getChangedSuffixLength(previousText, text);
-  const pendingCharCount = Array.from(segments.pendingText).length;
-  const pendingRevealCount = Math.min(revealCharCount, pendingCharCount);
-  const confirmedRevealCount = Math.max(0, revealCharCount - pendingRevealCount);
-  const confirmedParts = splitTextTail(segments.confirmedText, confirmedRevealCount);
-  const pendingParts = splitTextTail(segments.pendingText, pendingRevealCount);
+  const revealLength = changedSuffixLength(previousText, text);
+  const confirmedParts = splitTextTail(
+    segments.confirmedText, Math.max(0, revealLength - segments.pendingText.length),
+  );
+  const pendingParts = splitTextTail(segments.pendingText, revealLength);
 
   useLayoutEffect(() => {
     const viewport = textViewportRef.current;
@@ -152,7 +134,7 @@ export function PreInputOverlay() {
       aria-label="语音预输入"
     >
       <div className="preinput-text" role="status" aria-live="polite">
-        <RoseCurveLoader compact={Boolean(text)} label={statusLabel} />
+        {visible ? <RoseCurveLoader compact={Boolean(text)} label={statusLabel} /> : null}
         {text ? (
           <span ref={textViewportRef} className="preinput-text__copy">
             <span className="preinput-text__content">

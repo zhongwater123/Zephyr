@@ -58,6 +58,17 @@ impl ConfigService {
             .clone()
     }
 
+    pub fn is_endpoint_trusted(
+        &self,
+        endpoint: &str,
+        purpose: crate::config::EndpointPurpose,
+    ) -> bool {
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_endpoint_trusted(endpoint, purpose)
+    }
+
     pub fn recovery(&self) -> ConfigRecovery {
         *self
             .recovery
@@ -148,11 +159,18 @@ impl ProviderService {
         self.model.option_pool(&config.asr)
     }
 
-    pub fn auth(&self) -> Result<VolcengineAuth, ConfigError> {
-        Ok(VolcengineAuth {
-            api_key: self.credentials.load_api_key()?,
-            app_key: self.credentials.load_app_key()?,
-            access_key: self.credentials.load_access_key()?,
+    fn auth(&self) -> Result<VolcengineAuth, ConfigError> {
+        // Only the configured handshake mode needs access to the OS key store.
+        Ok(match self.profile.auth_mode {
+            VolcengineAuthMode::ApiKey => VolcengineAuth {
+                api_key: self.credentials.load_api_key()?,
+                ..VolcengineAuth::default()
+            },
+            VolcengineAuthMode::AppAccess => VolcengineAuth {
+                app_key: self.credentials.load_app_key()?,
+                access_key: self.credentials.load_access_key()?,
+                ..VolcengineAuth::default()
+            },
         })
     }
 
@@ -212,7 +230,7 @@ impl AppServices {
         let repository: Arc<dyn ConfigRepository> = Arc::new(JsonConfigRepository::production()?);
         let loaded = repository.load().unwrap_or(loaded);
         let config = Arc::new(ConfigService::new(loaded, repository, credentials.clone()));
-        let sqlite = Arc::new(SqliteStore);
+        let sqlite = Arc::new(SqliteStore::default());
         let prompt_repository = Arc::new(
             PromptRepository::bundled()
                 .map_err(|error| ConfigError::Read(format!("prompt bundle invalid: {error}")))?,
@@ -263,17 +281,22 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MemoryCredentialStore;
+    struct MemoryCredentialStore {
+        reads: Mutex<Vec<&'static str>>,
+    }
 
     impl CredentialStore for MemoryCredentialStore {
         fn load_api_key(&self) -> Result<Option<String>, ConfigError> {
-            Ok(None)
+            self.reads.lock().unwrap().push("api");
+            Ok(Some("test-api".into()))
         }
         fn load_app_key(&self) -> Result<Option<String>, ConfigError> {
-            Ok(None)
+            self.reads.lock().unwrap().push("app");
+            Ok(Some("test-app".into()))
         }
         fn load_access_key(&self) -> Result<Option<String>, ConfigError> {
-            Ok(None)
+            self.reads.lock().unwrap().push("access");
+            Ok(Some("test-access".into()))
         }
         fn load_deepseek_api_key(&self) -> Result<Option<String>, ConfigError> {
             Ok(None)
@@ -305,8 +328,24 @@ mod tests {
                 value: Mutex::new(loaded),
                 fail_save,
             }),
-            Arc::new(MemoryCredentialStore),
+            Arc::new(MemoryCredentialStore::default()),
         )
+    }
+
+    #[test]
+    fn provider_reads_only_the_credentials_used_by_the_selected_handshake() {
+        let store = Arc::new(MemoryCredentialStore::default());
+        let mut provider = ProviderService::new(store.clone());
+        provider.profile.auth_mode = VolcengineAuthMode::ApiKey;
+        let auth = provider.auth().unwrap();
+        assert_eq!(*store.reads.lock().unwrap(), ["api"]);
+        assert!(auth.api_key.is_some() && auth.app_key.is_none() && auth.access_key.is_none());
+
+        store.reads.lock().unwrap().clear();
+        provider.profile.auth_mode = VolcengineAuthMode::AppAccess;
+        let auth = provider.auth().unwrap();
+        assert_eq!(*store.reads.lock().unwrap(), ["app", "access"]);
+        assert!(auth.api_key.is_none() && auth.app_key.is_some() && auth.access_key.is_some());
     }
 
     #[test]

@@ -59,6 +59,7 @@ describe("PreInputOverlay", () => {
     vi.mocked(usePreInputPayload).mockReturnValue({ payload, visible: false });
     rerender(<PreInputOverlay />);
     expect(container.querySelector(".preinput-shell")?.classList.contains("visible")).toBe(false);
+    expect(container.querySelector(".preinput-loader")).toBeNull();
   });
 
   it("follows the latest incremental text with linear animation", () => {
@@ -128,5 +129,20 @@ describe("PreInputOverlay", () => {
       "等待识别最新增量继续",
     );
     expect(container.querySelector(".preinput-text__reveal")?.textContent).toBe("继续");
+
+    // Both the particle loop and a pending scroll must stop on hide.
+    scrollHeight = 320;
+    vi.mocked(usePreInputPayload).mockReturnValue({
+      payload: { ...payload, seq: 4, text: `${payload.text}最新增量继续录音` },
+      visible: true,
+    });
+    rerender(<PreInputOverlay />);
+    expect(frames.size).toBe(2);
+    vi.mocked(usePreInputPayload).mockReturnValue({
+      payload: { ...payload, text: "", seq: 5 },
+      visible: false,
+    });
+    rerender(<PreInputOverlay />);
+    expect(frames.size).toBe(0);
   });
 });

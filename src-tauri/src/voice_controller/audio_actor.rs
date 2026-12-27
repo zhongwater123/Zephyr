@@ -7,14 +7,18 @@ use tokio::sync::{mpsc, oneshot};
 
 const AUDIO_CONTROL_CAPACITY: usize = 4;
 
+struct CaptureRequest {
+    chunk_duration_ms: u16,
+    chunk_sender: mpsc::Sender<AudioChunk>,
+    queue_monitor: Arc<AudioQueueMonitor>,
+    incident_tap: Option<IncidentAudioTap>,
+    cancellation: Arc<SessionCancellation>,
+}
+
 enum AudioCommand {
     Start {
         session_id: u64,
-        chunk_duration_ms: u16,
-        chunk_sender: mpsc::Sender<AudioChunk>,
-        queue_monitor: Arc<AudioQueueMonitor>,
-        incident_tap: Option<IncidentAudioTap>,
-        cancellation: Arc<SessionCancellation>,
+        request: CaptureRequest,
         response: oneshot::Sender<Result<AudioStreamInfo, String>>,
     },
     Stop {
@@ -38,7 +42,16 @@ pub(super) struct AudioSessionHandle {
 impl AudioSessionHandle {
     pub(super) fn spawn() -> Self {
         let (tx, rx) = mpsc::channel(AUDIO_CONTROL_CAPACITY);
-        tauri::async_runtime::spawn(AudioSessionActor::new(rx).run());
+        tauri::async_runtime::spawn(AudioSessionActor { rx }.run(|request| {
+            Recorder::start_streaming(
+                request.chunk_duration_ms,
+                request.chunk_sender,
+                request.queue_monitor,
+                request.incident_tap,
+                || request.cancellation.is_cancelled(),
+            )
+            .map_err(|error| error.to_string())
+        }));
         Self { tx }
     }
 
@@ -55,11 +68,13 @@ impl AudioSessionHandle {
         self.tx
             .send(AudioCommand::Start {
                 session_id,
-                chunk_duration_ms,
-                chunk_sender,
-                queue_monitor,
-                incident_tap,
-                cancellation,
+                request: CaptureRequest {
+                    chunk_duration_ms,
+                    chunk_sender,
+                    queue_monitor,
+                    incident_tap,
+                    cancellation,
+                },
                 response,
             })
             .await
@@ -122,117 +137,131 @@ impl AudioSessionHandle {
 }
 
 struct AudioSessionActor {
-    recorder: Recorder,
-    ownership: AudioOwnership,
     rx: mpsc::Receiver<AudioCommand>,
 }
 
-#[derive(Default)]
-struct AudioOwnership {
-    current_session: Option<u64>,
+struct Recording<S> {
+    id: u64,
+    cancellation: Arc<SessionCancellation>,
+    recorder: Recorder<S>,
 }
 
-impl AudioOwnership {
-    fn is_available(&self) -> bool {
-        self.current_session.is_none()
-    }
+type StopReply = oneshot::Sender<Result<Duration, String>>;
 
-    fn started(&mut self, session_id: u64) {
-        self.current_session = Some(session_id);
-    }
-
-    fn take_if_current(&mut self, session_id: u64) -> bool {
-        if self.current_session == Some(session_id) {
-            self.current_session = None;
-            true
-        } else {
-            false
+impl<S: Send + 'static> Recording<S> {
+    async fn close(self, reply: Option<StopReply>) {
+        let result = self
+            .recorder
+            .stop_streaming()
+            .map_err(|error| error.to_string());
+        if let Some(reply) = reply {
+            let _ = reply.send(result);
         }
-    }
-
-    fn take(&mut self) -> bool {
-        self.current_session.take().is_some()
+        // CPAL can join a device thread in Drop. Let ASR proceed immediately,
+        // but don't open another microphone until teardown actually completes.
+        if let Err(error) = tokio::task::spawn_blocking(move || drop(self.recorder)).await {
+            log::error!("audio stream teardown failed: {error}");
+        }
     }
 }
 
 impl AudioSessionActor {
-    fn new(rx: mpsc::Receiver<AudioCommand>) -> Self {
-        Self {
-            recorder: Recorder::new(),
-            ownership: AudioOwnership::default(),
-            rx,
-        }
-    }
-
-    async fn run(mut self) {
-        while let Some(command) = self.rx.recv().await {
+    async fn run<S: Send + 'static>(
+        mut self,
+        open: impl Fn(CaptureRequest) -> Result<(Recorder<S>, AudioStreamInfo), String>
+            + Clone
+            + Send
+            + 'static,
+    ) {
+        let mut active: Option<Recording<S>> = None;
+        loop {
+            // A full control mailbox cannot prevent token cancellation.
+            let command = if let Some(recording) = &active {
+                tokio::select! {
+                    biased;
+                    _ = recording.cancellation.cancelled() => {
+                        if let Some(recording) = active.take() {
+                            recording.close(None).await;
+                        }
+                        continue;
+                    }
+                    command = self.rx.recv() => command,
+                }
+            } else {
+                self.rx.recv().await
+            };
+            let Some(command) = command else { break };
             match command {
                 AudioCommand::Start {
                     session_id,
-                    chunk_duration_ms,
-                    chunk_sender,
-                    queue_monitor,
-                    incident_tap,
-                    cancellation,
+                    request,
                     response,
                 } => {
-                    let outcome = if cancellation.is_cancelled() {
-                        Err("录音启动已取消".to_string())
-                    } else if !self.ownership.is_available() {
-                        Err("已有录音会话占用音频设备".to_string())
-                    } else {
-                        match self.recorder.start_streaming(
-                            chunk_duration_ms,
-                            chunk_sender,
-                            queue_monitor,
-                            incident_tap,
-                        ) {
-                            Ok(_info) if cancellation.is_cancelled() => {
-                                let _ = self.recorder.stop_streaming();
-                                Err("录音启动已取消".to_string())
+                    if request.cancellation.is_cancelled() || response.is_closed() {
+                        let _ = response.send(Err("录音启动已取消".to_string()));
+                        continue;
+                    }
+                    if active.is_some() {
+                        let _ = response.send(Err("已有录音会话占用音频设备".to_string()));
+                        continue;
+                    }
+                    let cancellation = request.cancellation.clone();
+                    let open = open.clone();
+                    let started = tokio::task::spawn_blocking(move || open(request))
+                        .await
+                        .map_err(|error| format!("音频执行器启动失败: {error}"))
+                        .and_then(|result| result);
+                    match started {
+                        Ok((recorder, info)) => {
+                            let recording = Recording {
+                                id: session_id,
+                                cancellation,
+                                recorder,
+                            };
+                            if recording.cancellation.is_cancelled() {
+                                let _ = response.send(Err("录音启动已取消".to_string()));
+                                recording.close(None).await;
+                            } else if response.send(Ok(info)).is_err() {
+                                recording.close(None).await;
+                            } else {
+                                active = Some(recording);
                             }
-                            Ok(info) => {
-                                self.ownership.started(session_id);
-                                Ok(info)
-                            }
-                            Err(error) => Err(error.to_string()),
                         }
-                    };
-                    let _ = response.send(outcome);
+                        Err(message) => {
+                            let _ = response.send(Err(message));
+                        }
+                    }
                 }
                 AudioCommand::Stop {
                     session_id,
                     response,
                 } => {
-                    let outcome = if self.ownership.take_if_current(session_id) {
-                        self.recorder
-                            .stop_streaming()
-                            .map_err(|error| error.to_string())
+                    if let Some(recording) = active.take_if(|r| r.id == session_id) {
+                        recording.close(Some(response)).await;
                     } else {
-                        Err("录音会话已过期".to_string())
-                    };
-                    let _ = response.send(outcome);
+                        let _ = response.send(Err("录音会话已过期".to_string()));
+                    }
                 }
                 AudioCommand::Cancel {
                     session_id,
                     response,
                 } => {
-                    if self.ownership.take_if_current(session_id) {
-                        let _ = self.recorder.stop_streaming();
+                    if let Some(recording) = active.take_if(|r| r.id == session_id) {
+                        recording.close(None).await;
                     }
                     let _ = response.send(());
                 }
                 AudioCommand::Shutdown { response } => {
-                    if self.ownership.take() {
-                        let _ = self.recorder.stop_streaming();
+                    if let Some(recording) = active.take() {
+                        recording.close(None).await;
                     }
                     let _ = response.send(());
                     break;
                 }
             }
         }
-        if self.ownership.take() {
-            let _ = self.recorder.stop_streaming();
+        if let Some(recording) = active {
+            recording.close(None).await;
         }
     }
 }
@@ -241,23 +270,159 @@ impl AudioSessionActor {
 mod tests {
     use super::*;
 
-    #[test]
-    fn audio_ownership_rejects_stale_stop_and_preserves_current_session() {
-        let mut ownership = AudioOwnership::default();
-        assert!(ownership.is_available());
-        ownership.started(8);
-        assert!(!ownership.take_if_current(7));
-        assert!(!ownership.is_available());
-        assert!(ownership.take_if_current(8));
-        assert!(ownership.is_available());
+    struct Device {
+        closed: mpsc::UnboundedSender<()>,
+        hold: Option<std::sync::mpsc::Receiver<()>>,
     }
 
-    #[test]
-    fn audio_ownership_allows_only_one_current_session() {
-        let mut ownership = AudioOwnership::default();
-        ownership.started(3);
-        assert!(!ownership.is_available());
-        assert!(ownership.take());
-        assert!(ownership.is_available());
+    impl Drop for Device {
+        fn drop(&mut self) {
+            if let Some(hold) = &self.hold {
+                let _ = hold.recv_timeout(Duration::from_secs(3));
+            }
+            let _ = self.closed.send(());
+        }
+    }
+
+    fn simulated_actor(
+        hold: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> (AudioSessionHandle, mpsc::UnboundedReceiver<()>) {
+        let (tx, rx) = mpsc::channel(AUDIO_CONTROL_CAPACITY);
+        let (closed, events) = mpsc::unbounded_channel();
+        let hold = Arc::new(std::sync::Mutex::new(hold));
+        tokio::spawn(AudioSessionActor { rx }.run(move |request| {
+            let device = Device {
+                closed: closed.clone(),
+                hold: hold.lock().unwrap().take(),
+            };
+            Ok((
+                Recorder::simulated(device, request.chunk_sender, request.queue_monitor),
+                AudioStreamInfo {
+                    sample_rate: 16000,
+                    channels: 1,
+                    encoding: "pcm_s16le",
+                    chunk_duration_ms: request.chunk_duration_ms,
+                },
+            ))
+        }));
+        (AudioSessionHandle { tx }, events)
+    }
+
+    async fn start(
+        audio: &AudioSessionHandle,
+        id: u64,
+        token: Arc<SessionCancellation>,
+    ) -> Result<mpsc::Receiver<AudioChunk>, String> {
+        let (tx, rx) = mpsc::channel(4);
+        audio.start(id, 1, tx, Arc::default(), None, token).await?;
+        Ok(rx)
+    }
+
+    #[tokio::test]
+    async fn stale_stop_and_second_start_preserve_the_current_recording() {
+        let (audio, mut closed) = simulated_actor(None);
+        let mut chunks = start(&audio, 8, Arc::default()).await.unwrap();
+        assert!(start(&audio, 9, Arc::default()).await.is_err());
+        assert!(audio.stop(7).await.is_err());
+        audio.cancel(7).await;
+        assert!(closed.try_recv().is_err());
+        audio.stop(8).await.unwrap();
+        assert!(chunks.try_recv().unwrap().is_final);
+        assert!(chunks.recv().await.is_none());
+        audio.shutdown().await;
+        assert_eq!(closed.try_recv(), Ok(()));
+        assert!(closed.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_and_tail_do_not_wait_for_device_drop_but_next_start_does() {
+        let (release, hold) = std::sync::mpsc::channel();
+        let (audio, mut closed) = simulated_actor(Some(hold));
+        let mut chunks = start(&audio, 1, Arc::default()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), audio.stop(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(chunks.try_recv().unwrap().is_final);
+        assert!(closed.try_recv().is_err());
+        let second = start(&audio, 2, Arc::default());
+        tokio::pin!(second);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut second)
+            .await
+            .is_err());
+        release.send(()).unwrap();
+        let _chunks = second.await.unwrap();
+        assert_eq!(closed.try_recv(), Ok(()));
+        audio.shutdown().await;
+        assert_eq!(closed.try_recv(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn cancelled_start_releases_a_late_device_even_with_a_full_mailbox() {
+        let (tx, rx) = mpsc::channel(AUDIO_CONTROL_CAPACITY);
+        let audio = AudioSessionHandle { tx };
+        let (opened, mut opening) = mpsc::unbounded_channel();
+        let (closed, mut events) = mpsc::unbounded_channel();
+        let (resume, hold) = std::sync::mpsc::channel();
+        let hold = Arc::new(std::sync::Mutex::new(hold));
+        tokio::spawn(AudioSessionActor { rx }.run(move |request| {
+            opened.send(()).unwrap();
+            hold.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            let device = Device {
+                closed: closed.clone(),
+                hold: None,
+            };
+            Ok((
+                Recorder::simulated(device, request.chunk_sender, request.queue_monitor),
+                AudioStreamInfo {
+                    sample_rate: 16000,
+                    channels: 1,
+                    encoding: "pcm_s16le",
+                    chunk_duration_ms: request.chunk_duration_ms,
+                },
+            ))
+        }));
+        let token = Arc::new(SessionCancellation::default());
+        let task = {
+            let handle = audio.clone();
+            let token = token.clone();
+            tokio::spawn(async move { start(&handle, 1, token).await })
+        };
+        assert_eq!(opening.recv().await, Some(()));
+        for _ in 0..AUDIO_CONTROL_CAPACITY {
+            audio.request_cancel(0).unwrap();
+        }
+        token.cancel();
+        assert!(audio.request_cancel(1).is_err());
+        resume.send(()).unwrap();
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        audio.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_token_alone_releases_device_and_allows_restart() {
+        let (audio, mut closed) = simulated_actor(None);
+        let token = Arc::new(SessionCancellation::default());
+        let _chunks = start(&audio, 1, token.clone()).await.unwrap();
+        token.cancel();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), closed.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        let _next = start(&audio, 2, Arc::default()).await.unwrap();
+        audio.cancel(2).await;
+        assert_eq!(closed.try_recv(), Ok(()));
+        audio.shutdown().await;
     }
 }

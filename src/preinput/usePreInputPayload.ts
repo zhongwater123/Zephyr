@@ -1,10 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useState } from "preact/hooks";
 import type { PreInputPayload } from "../domain";
 import { preinputApi } from "../ipc/client";
-
-const FAST_SYNC_INTERVAL_MS = 50;
-const FAST_SYNC_DURATION_MS = 1000;
 
 const initialPayload: PreInputPayload = {
   sessionId: 0,
@@ -16,89 +13,64 @@ const initialPayload: PreInputPayload = {
 };
 
 export function usePreInputPayload() {
-  const [payload, setPayload] = useState<PreInputPayload>(initialPayload);
-  const [visible, setVisible] = useState(false);
-  const latestSession = useRef(0);
-  const latestSeq = useRef(0);
-  const closedSession = useRef(0);
+  const [payload, setPayload] = useState<PreInputPayload | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.classList.add("preinput-root");
     document.body.classList.add("preinput-body");
     let disposed = false;
-    let fastSyncTimer: number | undefined;
-    let fastSyncStopTimer: number | undefined;
+    let latestSession = 0;
+    let latestSeq = 0;
+    let closed = false;
 
-    const acceptPayload = (nextPayload: PreInputPayload) => {
-      if (nextPayload.sessionId < latestSession.current) return;
-      if (nextPayload.sessionId === closedSession.current) return;
-      if (nextPayload.sessionId > latestSession.current) {
-        latestSession.current = nextPayload.sessionId;
-        latestSeq.current = 0;
-      }
-      if (nextPayload.seq <= latestSeq.current) return;
-      latestSeq.current = nextPayload.seq;
-      setPayload(nextPayload);
-      setVisible(true);
+    const receive = (next: PreInputPayload, hide = false) => {
+      if (disposed || next.sessionId < latestSession) return;
+      if (next.sessionId === latestSession && (closed || next.seq <= latestSeq)) return;
+      latestSession = next.sessionId;
+      latestSeq = next.seq;
+      closed = hide;
+      setPayload(hide ? null : next);
     };
 
-    const syncPayload = async () => {
+    // Subscribe before reading the snapshot. Events can race either the
+    // subscriptions or the reply, including a new session after an empty read.
+    const listeners = [
+      listen<PreInputPayload>("preinput_show", ({ payload }) => receive(payload)),
+      listen<PreInputPayload>("preinput_update", ({ payload }) => receive(payload)),
+      listen<PreInputPayload>("preinput_hide", ({ payload }) => receive(payload, true)),
+    ];
+    const ready = Promise.allSettled(listeners);
+    void ready.then(async (results) => {
+      if (disposed) return;
+      if (results.some((result) => result.status === "rejected")) {
+        console.warn("Preinput event subscription failed");
+      }
+      const session = latestSession;
+      const seq = latestSeq;
       try {
-        const nextPayload = await preinputApi.getPayload();
+        const snapshot = await preinputApi.getPayload();
         if (disposed) return;
-        if (nextPayload) acceptPayload(nextPayload);
-        else setVisible(false);
+        if (snapshot) receive(snapshot);
+        else if (session === latestSession && seq === latestSeq) {
+          closed = true;
+          setPayload(null);
+        }
       } catch {
-        // 后端尚未就绪时，悬浮预输入框保持安静。
+        // Already registered event listeners still supply live updates.
       }
-    };
-
-    const stopFastSync = () => {
-      if (fastSyncTimer !== undefined) {
-        window.clearInterval(fastSyncTimer);
-        fastSyncTimer = undefined;
-      }
-      if (fastSyncStopTimer !== undefined) {
-        window.clearTimeout(fastSyncStopTimer);
-        fastSyncStopTimer = undefined;
-      }
-    };
-
-    const startFastSync = () => {
-      stopFastSync();
-      void syncPayload();
-      fastSyncTimer = window.setInterval(syncPayload, FAST_SYNC_INTERVAL_MS);
-      fastSyncStopTimer = window.setTimeout(stopFastSync, FAST_SYNC_DURATION_MS);
-    };
-
-    const unlistenShow = listen<PreInputPayload>("preinput_show", (event) => {
-      acceptPayload(event.payload);
-      startFastSync();
     });
-    const unlistenUpdate = listen<PreInputPayload>("preinput_update", (event) => {
-      acceptPayload(event.payload);
-    });
-    const unlistenHide = listen<PreInputPayload>("preinput_hide", (event) => {
-      stopFastSync();
-      if (event.payload.sessionId >= latestSession.current) {
-        latestSession.current = event.payload.sessionId;
-        latestSeq.current = event.payload.seq;
-        closedSession.current = event.payload.sessionId;
-      }
-      setVisible(false);
-    });
-    startFastSync();
 
     return () => {
       disposed = true;
-      stopFastSync();
       document.documentElement.classList.remove("preinput-root");
       document.body.classList.remove("preinput-body");
-      unlistenShow.then((dispose) => dispose());
-      unlistenUpdate.then((dispose) => dispose());
-      unlistenHide.then((dispose) => dispose());
+      void ready.then((results) => {
+        for (const result of results) {
+          if (result.status === "fulfilled") result.value();
+        }
+      });
     };
   }, []);
 
-  return { payload, visible };
+  return { payload: payload ?? initialPayload, visible: payload !== null };
 }

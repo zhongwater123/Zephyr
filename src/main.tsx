@@ -1,7 +1,5 @@
 import { render } from "preact";
-import "./styles.css";
 import { FrontendErrorBoundary, installGlobalFrontendIncidentCapture } from "./app/FrontendErrorBoundary";
-import "./styles-v2.css";
 
 const isPreinput = new URLSearchParams(window.location.search).get("window") === "preinput";
 
